@@ -27,6 +27,68 @@ export interface PositionView {
   status: string;
   openedAt: number;
 }
+export interface FeedHealth {
+  state: "disabled" | "idle" | "connecting" | "syncing" | "live" | "reconnecting" | "stopped";
+  message: string;
+  subscribedMarkets: number;
+  readyMarkets: number;
+  lastMessageAt: number | null;
+  reconnects: number;
+}
+export interface LiquidationEstimate {
+  status: "complete" | "partial" | "no_buyers" | "stale" | "unavailable" | "market_closed" | "fees_unverified" | "invalid";
+  sellableQuantity: number;
+  unpricedQuantity: number;
+  grossProceedsMicros: number | null;
+  estimatedSaleFeesMicros: number | null;
+  netProceedsMicros: number | null;
+  pricedNetMicros: number | null;
+  netMicros: number | null;
+}
+export interface HoldingPerformance {
+  holdingId: string;
+  quantity: number;
+  soldQuantity: number | null;
+  paidFeesMicros: number | null;
+  realizedNetMicros: number | null;
+  realizedGrossMicros: number | null;
+  realizedFeesMicros: number | null;
+  closed: boolean;
+  partialExit: boolean;
+  unresolvedExit: boolean;
+  closeReason: "sale" | "settlement" | "unknown" | null;
+  liquidation: LiquidationEstimate;
+}
+export interface PerformanceSummary {
+  mode: "practice" | "live";
+  realizedNetMicros: number;
+  todayNetMicros: number;
+  realizedGrossMicros: number | null;
+  realizedFeesMicros: number | null;
+  recordedFeesMicros: number;
+  feesComplete: boolean;
+  closedTrades: number;
+  wins: number;
+  losses: number;
+  breakeven: number;
+  unclassifiedClosed: number;
+  openPositions: number;
+  openCostMicros: number;
+  pendingPurchaseMicros: number;
+  partialExitPositions: number;
+  unresolvedOrders: number;
+  pendingExitOrders: number;
+  underfilledOrders: number;
+  liquidation: {
+    complete: boolean;
+    netMicros: number | null;
+    pricedNetMicros: number;
+    sellableQuantity: number;
+    unpricedQuantity: number;
+    estimatedSaleFeesMicros: number;
+  };
+  holdings: HoldingPerformance[];
+}
 export interface Dashboard {
   mode: "practice" | "live";
   paused: boolean;
@@ -38,6 +100,7 @@ export interface Dashboard {
   };
   games: GameView[];
   positions: PositionView[];
+  performance: PerformanceSummary;
   history: {
     id?: number;
     at: number;
@@ -54,6 +117,7 @@ export interface Dashboard {
     trades: number;
   };
   health: {
+    feed: FeedHealth;
     market: string;
     clock: string;
     lastScan: number | null;
@@ -91,3 +155,5 @@ export const money = (units: number) =>
   );
 export const cents = (units: number | null) =>
   units === null ? "—" : `${Number((units / 100).toFixed(2))}¢`;
+export const moneyMicros = (micros: number | null) =>
+  micros === null ? "—" : money(micros / 100);

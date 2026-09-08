@@ -30,10 +30,15 @@ import {
 import {
   cents,
   money,
+  moneyMicros,
   request,
   type Dashboard,
   type Page,
   type GameView,
+  type FeedHealth,
+  type PerformanceSummary,
+  type PositionView,
+  type HoldingPerformance,
 } from "./api";
 
 const pages: { name: Page; icon: typeof Gauge }[] = [
@@ -289,7 +294,7 @@ export default function App() {
                       icon={Wallet}
                     />
                     <Metric
-                      label="Net result"
+                      label="Realized net result"
                       value={money(d.metrics.realized)}
                       detail={
                         d.mode === "practice"
@@ -301,7 +306,7 @@ export default function App() {
                     <Metric
                       label="Open positions"
                       value={String(d.positions.length).padStart(2, "0")}
-                      detail={`${d.metrics.trades} completed ${d.mode === "practice" ? "practice " : ""}trades`}
+                      detail={`${d.performance.closedTrades} completed ${d.mode === "practice" ? "practice " : ""}trades`}
                       icon={Flag}
                     />
                     <Metric
@@ -376,11 +381,7 @@ export default function App() {
                           {d.paused ? "Paused" : "Watching"}
                         </span>
                       </div>
-                      <StatusLine
-                        icon={Radio}
-                        label="Market connection"
-                        text={d.health.market}
-                      />
+                      <FeedStatus feed={d.health.feed} market={d.health.market} />
                       <StatusLine
                         icon={Clock3}
                         label="Game-clock coverage"
@@ -409,6 +410,7 @@ export default function App() {
                       </button>
                     </section>
                   </div>
+                  <PerformancePanel performance={d.performance} />
                   <section className="panel">
                     <div className="section-top">
                       <div>
@@ -467,38 +469,11 @@ export default function App() {
                       text="When a game meets your entry rules, its position and exit target appear here."
                     />
                   ) : (
-                    <div className="table-scroll">
-                      <table>
-                        <thead>
-                          <tr>
-                            <th>Team / Game</th>
-                            <th>Contracts</th>
-                            <th>Entry</th>
-                            <th>Target</th>
-                            <th>Available bid</th>
-                            <th>Cost + fees</th>
-                            <th>Exit status</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {d.positions.map((p) => (
-                            <tr key={p.id}>
-                              <td>
-                                <strong>{p.team}</strong>
-                                <small>{p.title}</small>
-                              </td>
-                              <td>{p.quantity}</td>
-                              <td>{cents(p.entry)}</td>
-                              <td className="price">{cents(p.target)}</td>
-                              <td>{cents(p.bid)}</td>
-                              <td>{money(p.cost)}</td>
-                              <td>
-                                <span className="reason">{p.status}</span>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
+                    <div className="position-list">
+                      {d.positions.map((p) => (
+                        <PositionCard key={p.id} position={p} practice={d.mode === "practice"}
+                          performance={d.performance.holdings.find((h) => h.holdingId === p.id)} />
+                      ))}
                     </div>
                   )}
                   <div className="panel-foot">
@@ -508,6 +483,8 @@ export default function App() {
                 </section>
               )}
               {page === "History" && (
+                <>
+                <PerformancePanel performance={d.performance} />
                 <section className="panel">
                   <div className="section-top">
                     <div>
@@ -559,6 +536,7 @@ export default function App() {
                     </div>
                   )}
                 </section>
+                </>
               )}
               {page === "Settings" && (
                 <SettingsPanel
@@ -738,6 +716,121 @@ function Metric({
     </section>
   );
 }
+function PerformancePanel({ performance: p }: { performance: PerformanceSummary }) {
+  const practice = p.mode === "practice";
+  return (
+    <section className="panel performance-panel" aria-labelledby="performance-title">
+      <div className="section-top">
+        <div>
+          <h2 id="performance-title">Results after fees</h2>
+          <p>{practice ? "Simulated fills and estimated fees" : "Confirmed Scout activity from your account"}</p>
+        </div>
+        <span className="small-tag light">{practice ? "PRACTICE RESULTS" : "CONFIRMED RESULTS"}</span>
+      </div>
+      <div className="performance-grid">
+        <div className="performance-item">
+          <span>{practice ? "Estimated fees recorded" : "Fees paid"}</span>
+          <strong>{moneyMicros(p.recordedFeesMicros)}</strong>
+          <p>Purchase and sale fees, including open positions.</p>
+        </div>
+        <div className="performance-item">
+          <span>Completed trades</span>
+          <strong>{p.closedTrades}</strong>
+          <p>{p.wins} profitable · {p.losses} losing · {p.breakeven} even{p.unclassifiedClosed > 0 && ` · ${p.unclassifiedClosed} unclassified`}</p>
+        </div>
+        <div className="performance-item">
+          <span>Reserved for pending buys</span>
+          <strong>{moneyMicros(p.pendingPurchaseMicros)}</strong>
+          <p>Part of money committed until the order is confirmed.</p>
+        </div>
+        <div className="performance-item">
+          <span>Exit orders awaiting confirmation</span>
+          <strong>{p.pendingExitOrders}</strong>
+          <p>{p.partialExitPositions} partly sold position{p.partialExitPositions !== 1 ? "s" : ""} still open.</p>
+        </div>
+      </div>
+      <div className="result-reconciliation">
+        <span>Realized before fees <strong>{moneyMicros(p.realizedGrossMicros)}</strong></span>
+        <span>Fees on realized activity <strong>{moneyMicros(p.realizedFeesMicros)}</strong></span>
+        <span>{practice ? "Simulated realized net" : "Realized net"} <strong className={p.realizedNetMicros >= 0 ? "positive" : "negative"}>{moneyMicros(p.realizedNetMicros)}</strong></span>
+      </div>
+      <div className="open-estimate">
+        <div>
+          <span className="eyebrow">OPEN POSITIONS · ESTIMATE</span>
+          <h3>{p.liquidation.complete ? "Net result if open positions sold now" : "Only part of your open position value is known"}</h3>
+          <p>
+            {p.openPositions === 0
+              ? "No open positions to value."
+              : p.liquidation.complete
+                ? "Based on current buyers, available quantities, entry costs, and estimated sale fees."
+                : `${p.liquidation.sellableQuantity} contracts have a current sale estimate; ${p.liquidation.unpricedQuantity} have no verified sale value.`}
+          </p>
+        </div>
+        <div className="estimate-value">
+          <strong>{moneyMicros(p.liquidation.netMicros)}</strong>
+          <span>{p.liquidation.complete ? "Unrealized, after estimated fees" : "Full result unavailable"}</span>
+          {!p.liquidation.complete && p.liquidation.sellableQuantity > 0 && (
+            <small>{moneyMicros(p.liquidation.pricedNetMicros)} on the priced portion only</small>
+          )}
+        </div>
+      </div>
+      <div className="panel-foot">
+        Estimates are separate from realized results. Prices and available buyers can change before a sale fills.
+        {p.underfilledOrders > 0 && ` ${p.underfilledOrders} completed order${p.underfilledOrders !== 1 ? "s" : ""} filled only part of the requested quantity.`}
+        {!p.feesComplete && " Some older fee records are incomplete; fee totals include only the records available."}
+      </div>
+    </section>
+  );
+}
+function PositionCard({ position: p, performance: h, practice }: {
+  position: PositionView;
+  performance: HoldingPerformance | undefined;
+  practice: boolean;
+}) {
+  const liquidation = h?.liquidation;
+  const quoteNotes = {
+    complete: "All remaining contracts have buyers at the quoted prices.",
+    partial: "Buyers cover only part of this position. The rest has no quoted sale value.",
+    no_buyers: "No buyers are available. The position remains open.",
+    stale: "Waiting for a fresh price update before estimating a sale.",
+    unavailable: "A current sale estimate is not available.",
+    market_closed: "This market is closed. A sale estimate is not available.",
+    fees_unverified: "Current fees could not be verified. A net sale estimate is not available.",
+    invalid: "The price data could not be verified. A sale estimate is not available.",
+  };
+  return (
+    <article className="position-card" aria-label={`${p.team} position`}>
+      <div className="position-heading">
+        <div><h3>{p.team}</h3><p>{p.title}</p></div>
+        <span className={`position-status ${h?.partialExit || h?.unresolvedExit ? "waiting" : ""}`}>{p.status}</span>
+      </div>
+      <dl className="position-numbers">
+        <div><dt>Contracts still open</dt><dd>{p.quantity}</dd></div>
+        <div><dt>Average entry</dt><dd>{cents(p.entry)}</dd></div>
+        <div><dt>Price target</dt><dd>{cents(p.target)}</dd></div>
+        <div><dt>Remaining cost + buy fees</dt><dd>{money(p.cost)}</dd></div>
+      </dl>
+      <div className="position-estimate">
+        <span className="eyebrow">CURRENT CASH-OUT ESTIMATE{practice ? " · SIMULATED" : ""}</span>
+        <dl className="position-numbers">
+          <div><dt>Contracts with buyers</dt><dd>{liquidation?.sellableQuantity ?? "—"} <small>of {p.quantity}</small></dd></div>
+          <div><dt>Sale proceeds after fees</dt><dd>{moneyMicros(liquidation?.netProceedsMicros ?? null)}</dd></div>
+          <div><dt>Estimated sale fees</dt><dd>{moneyMicros(liquidation?.estimatedSaleFeesMicros ?? null)}</dd></div>
+          <div><dt>Net gain / loss on all remaining</dt><dd>{moneyMicros(liquidation?.netMicros ?? null)}</dd></div>
+        </dl>
+        <p>{liquidation ? quoteNotes[liquidation.status] : "Waiting for a current sale estimate."}
+          {liquidation?.status === "partial" && ` Estimated net on the ${liquidation.sellableQuantity} contracts with buyers: ${moneyMicros(liquidation.pricedNetMicros)}. ${liquidation.unpricedQuantity} contracts remain without a sale value.`}
+          {liquidation && liquidation.status !== "complete" && " An unavailable value is not zero."}
+        </p>
+      </div>
+      <div className="position-progress">
+        <span>{h?.soldQuantity === null || h?.soldQuantity === undefined ? "Sold quantity unavailable" : `${h.soldQuantity} contracts sold so far`}</span>
+        <span>{practice ? "Simulated realized net" : "Realized net"}: <strong>{moneyMicros(h?.realizedNetMicros ?? null)}</strong></span>
+        {h?.unresolvedExit && <span className="pending-note"><Clock3 size={14} />Exit awaiting confirmation; remaining contracts stay open.</span>}
+      </div>
+    </article>
+  );
+}
 function StatusLine({
   icon: Icon,
   label,
@@ -754,6 +847,37 @@ function StatusLine({
         <span>{label}</span>
         <strong>{text}</strong>
       </div>
+    </div>
+  );
+}
+function FeedStatus({ feed, market }: { feed: FeedHealth; market: string }) {
+  const labels: Record<FeedHealth["state"], string> = {
+    disabled: "Polling prices",
+    idle: "Ready for active markets",
+    connecting: "Connecting to streaming prices",
+    syncing: "Syncing streaming prices",
+    live: "Streaming prices",
+    reconnecting: "Reconnecting · polling fallback",
+    stopped: "Streaming stopped",
+  };
+  return (
+    <div className={`feed-status ${feed.state === "live" ? "connected" : ""}`}>
+      <div className="feed-heading">
+        <Radio size={18} />
+        <div>
+          <span>Price feed</span>
+          <strong>{labels[feed.state]}</strong>
+        </div>
+        <span className="dot" />
+      </div>
+      <p>{feed.message}</p>
+      {feed.subscribedMarkets > 0 && (
+        <small>
+          {feed.readyMarkets} of {feed.subscribedMarkets} markets synced
+          {feed.lastMessageAt && ` · Last update ${time(feed.lastMessageAt)}`}
+        </small>
+      )}
+      <small>{market}</small>
     </div>
   );
 }
@@ -980,9 +1104,11 @@ function SettingsPanel({
             : "Connect Kalshi when ready."}
         </h2>
         <p>
-          Practice uses public data. Live trading needs an API key ID and the
-          private-key file stored on this computer.
+          Practice works with public price polling. Connect an API key to use
+          streaming prices in Practice too. Your key does not enable live
+          trading; that is a separate step below.
         </p>
+        <FeedStatus feed={d.health.feed} market={d.health.market} />
         <a
           className="text-button inline-link"
           href="https://kalshi.com/account/profile"
