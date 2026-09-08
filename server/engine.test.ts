@@ -22,6 +22,7 @@ import {
   type SubmitOrderInput,
   type SubmitOrderResult,
 } from "./kalshi.ts";
+import type { PriceStream } from "./stream.ts";
 
 const NOW = Date.parse("2026-09-12T19:00:00Z");
 const makeGame = (id = "1", changes: Partial<KalshiGame> = {}): KalshiGame => ({
@@ -242,6 +243,7 @@ function fixture(
     live?: boolean;
     state?: PersistentState;
     games?: KalshiGame[];
+    stream?: MockStream;
   } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), "scout-engine-test-"));
@@ -268,14 +270,35 @@ function fixture(
       liveFlags.push(live);
       return mock;
     },
+    ...(options.stream ? { priceStreamFactory: (_c: unknown, onBook: (ticker: string) => void) => {
+      options.stream!.onBook = onBook;
+      return options.stream!;
+    } } : {}),
   };
   const engine = new Engine(store, engineOptions);
   engine.state.paused = false;
-  t.after(() => {
-    store.close();
+  t.after(async () => {
+    await engine.stop();
     rmSync(dir, { recursive: true, force: true });
   });
   return { engine, store, mock, time, engineOptions, liveFlags };
+}
+
+class MockStream implements PriceStream {
+  books = new Map<string, OrderBook>();
+  markets: string[] = [];
+  onBook?: (ticker: string) => void;
+  connected = true;
+  setMarkets(tickers: string[]) { this.markets = tickers; }
+  getBook(ticker: string) { return this.connected ? this.books.get(ticker) ?? null : null; }
+  getStatus() { return {
+    state: this.connected ? "live" as const : "reconnecting" as const,
+    message: this.connected ? "Streaming prices" : "Using ordinary price checks while reconnecting.",
+    subscribedMarkets: this.markets.length, readyMarkets: this.connected ? this.books.size : 0,
+    lastMessageAt: NOW, reconnects: 0,
+  }; }
+  emit(ticker: string, book: OrderBook) { this.books.set(ticker, book); this.onBook?.(ticker); }
+  stop() { this.connected = false; }
 }
 
 test("practice mode uses real-looking data but never calls submit or cancel", async (t) => {
@@ -293,6 +316,87 @@ test("practice mode uses real-looking data but never calls submit or cancel", as
       engine.state.holdings[0]!.entryFeesMicros,
     5_000_000,
   );
+});
+
+test("streaming prices trigger a paused holding's exit before the next polling scan", async (t) => {
+  const stream = new MockStream(), state = freshState(), g = makeGame();
+  state.holdings = [makeHolding(g, { quantity: 2, costMicros: 160_000, entryFeesMicros: 10_000, initialCostMicros: 160_000, initialQuantityHundredths: 200 })];
+  const { engine, mock } = fixture(t, { state, stream });
+  engine.requestPause();
+  await engine.exclusive(() => engine.tick());
+  const scans = mock.calls.length;
+  stream.emit(g.marketTicker, { ...makeBook(), bids: [{ price: 1600, quantity: 0.5 }], asks: [{ price: 1800, quantity: 20 }] });
+  await new Promise(resolve => setTimeout(resolve, 125));
+  await engine.exclusive(() => {});
+  assert.equal(engine.state.holdings[0]!.quantity, 1.5);
+  assert.equal(mock.calls.length, scans, "price event must not start another full discovery or clock scan");
+  assert.equal(mock.submissions.length, 0);
+  assert.equal(engine.snapshot().performance.partialExitPositions, 1);
+  assert.equal(engine.snapshot().performance.liquidation.unpricedQuantity, 1.5);
+  stream.emit(g.marketTicker, { ...makeBook(), bids: [{ price: 1600, quantity: 0.5 }], asks: [{ price: 1900, quantity: 30 }] });
+  await new Promise(resolve => setTimeout(resolve, 125));
+  await engine.exclusive(() => {});
+  assert.equal(engine.state.holdings[0]!.quantity, 1.5, "another update must not reuse consumed practice buyers");
+  stream.emit(g.marketTicker, { ...makeBook(), bids: [{ price: 1600, quantity: 2 }], asks: [{ price: 1900, quantity: 30 }] });
+  await new Promise(resolve => setTimeout(resolve, 125));
+  await engine.exclusive(() => {});
+  assert.equal(engine.state.holdings[0]!.quantity, 0);
+});
+
+test("a stream that loses coherence cannot sell from its cached price; REST recovers", async (t) => {
+  const stream = new MockStream(), g = makeGame(), state = freshState();
+  state.holdings = [makeHolding(g)];
+  const { engine, mock } = fixture(t, { state, stream });
+  engine.requestPause();
+  await engine.exclusive(() => engine.tick());
+  stream.emit(g.marketTicker, { ...makeBook(), bids: [{ price: 1600, quantity: 10 }], asks: [{ price: 1800, quantity: 10 }] });
+  stream.connected = false;
+  await new Promise(resolve => setTimeout(resolve, 125));
+  await engine.exclusive(() => {});
+  assert.equal(engine.state.holdings[0]!.quantity, 1);
+  assert.equal(engine.snapshot().health.feed.state, "reconnecting");
+  mock.books.set(g.marketTicker, { ...makeBook(), bids: [{ price: 1600, quantity: 10 }], asks: [{ price: 1800, quantity: 10 }] });
+  await engine.exclusive(() => engine.tick());
+  assert.equal(engine.state.holdings[0]!.quantity, 0);
+});
+
+test("slow game discovery does not hold the engine lock while a streamed exit arrives", async (t) => {
+  const stream = new MockStream(), g = makeGame(), state = freshState();
+  state.holdings = [makeHolding(g)];
+  const { engine, mock } = fixture(t, { state, stream });
+  engine.requestPause();
+  let release!: () => void;
+  mock.discoverCollegeFootball = () => new Promise(resolve => {
+    release = () => resolve({ games: [g], observedAt: NOW, warnings: [] });
+  });
+  try {
+    await engine.exclusive(() => engine.tick());
+    stream.emit(g.marketTicker, { ...makeBook(), bids: [{ price: 1600, quantity: 10 }], asks: [{ price: 1800, quantity: 10 }] });
+    await new Promise(resolve => setTimeout(resolve, 125));
+    await engine.exclusive(() => {});
+    assert.equal(engine.state.holdings[0]!.quantity, 0);
+  } finally { release(); }
+});
+
+test("streamed live orders retain a short dispatch deadline and a connection recheck", async (t) => {
+  const stream = new MockStream(), g = makeGame(), state = freshState();
+  state.mode = "live";
+  state.holdings = [makeHolding(g, { mode: "live" })];
+  const { engine, mock } = fixture(t, { state, stream, live: true });
+  mock.positions = [{ ticker: g.marketTicker, quantity: 1, quantityHundredths: 100, updatedAt: NOW }];
+  stream.books.set(g.marketTicker, { ...makeBook(), bids: [{ price: 1600, quantity: 10 }], asks: [{ price: 1800, quantity: 10 }] });
+  engine.requestPause();
+  mock.submit = async input => {
+    assert.equal(input.validUntil, NOW + 2000);
+    assert.equal(input.validateBeforeSubmit?.(), true);
+    stream.connected = false;
+    assert.equal(input.validateBeforeSubmit?.(), false);
+    throw new KalshiApiError("Price stream invalidated before dispatch", 400);
+  };
+  await engine.exclusive(() => engine.tick());
+  assert.equal(mock.submissions.length, 1);
+  assert.equal(engine.state.holdings[0]!.quantity, 1);
+  assert.equal(engine.state.intents[0]!.status, "done");
 });
 
 test("cash balance is enforced and at most one live order uses an account snapshot", async (t) => {

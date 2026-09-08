@@ -129,6 +129,8 @@ export interface SubmitOrderInput {
   fee?: FeeMetadata;
   /** Absolute deadline for the quote/clock/entry decision; checked again after waiting for dispatch. */
   validUntil?: number;
+  /** Last-moment stream continuity check, after authentication and request queueing. */
+  validateBeforeSubmit?: () => boolean;
 }
 export interface SubmitOrderResult {
   orderId: string;
@@ -570,6 +572,24 @@ export class KalshiClient {
       (this.options.privateKeyPath || this.options.privateKeyPem),
     );
   }
+  /** A fresh handshake signature; this never exposes the private key or places an order. */
+  async websocketAuthentication(): Promise<{
+    url: string;
+    headers: Record<string, string>;
+  }> {
+    if (!this.hasCredentials)
+      throw new Error("Kalshi API credentials are not configured.");
+    const key = await this.privateKey();
+    const url = new URL(
+      this.options.environment === "demo"
+        ? "wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2"
+        : "wss://external-api-ws.kalshi.com/trade-api/ws/v2",
+    );
+    return {
+      url: url.href,
+      headers: signingHeaders(this.options.keyId!, key, "GET", url, this.now()),
+    };
+  }
   private async privateKey(): Promise<KeyObject> {
     this.keyPromise ??= (async () => {
       if (this.options.privateKeyPem)
@@ -625,7 +645,6 @@ export class KalshiClient {
       method !== "GET",
       this.options.minRequestIntervalMs ?? 125,
     );
-    preflight?.();
     let headers: Record<string, string> = { Accept: "application/json" };
     if (body !== undefined) headers["Content-Type"] = "application/json";
     if (auth) {
@@ -634,6 +653,7 @@ export class KalshiClient {
         ...signingHeaders(this.options.keyId!, key!, method, url, this.now()),
       };
     }
+    preflight?.();
     let response: Response;
     try {
       response = await this.fetcher(url, {
@@ -1173,6 +1193,12 @@ export class KalshiClient {
       },
       true,
       () => {
+        if (input.validateBeforeSubmit && !input.validateBeforeSubmit())
+          throw new KalshiApiError(
+            "Price stream changed or disconnected before submission.",
+            400,
+            false,
+          );
         if (input.validUntil !== undefined && this.now() > input.validUntil)
           throw new KalshiApiError(
             "Saved order expired before submission.",

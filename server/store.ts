@@ -34,6 +34,7 @@ export interface Holding {
   initialQuantityHundredths?: number;
   forceClose: boolean;
   exitReason?: string;
+  settlement?: { at: number; revenueMicros: number; quantityHundredths: number };
   game: unknown;
 }
 export interface Intent {

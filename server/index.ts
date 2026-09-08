@@ -70,7 +70,7 @@ app.use((req, res, next) => {
 });
 app.use(express.json({ limit: "16kb" }));
 app.get("/api/health", (_req, res) =>
-  res.json({ ok: true, application: "first-half-scout", version: "1.0.0" }),
+  res.json({ ok: true, application: "first-half-scout", version: "1.1.0" }),
 );
 app.get("/api/state", (_req, res) => res.json(engine.snapshot(csrf)));
 const amount = z.number().int().min(100).max(10_000_000); // Explicit single-user guard against accidental giant inputs.
