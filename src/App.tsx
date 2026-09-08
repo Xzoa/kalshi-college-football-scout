@@ -58,6 +58,12 @@ function time(ms: number) {
     minute: "2-digit",
   });
 }
+const dollarCents = (price: number) => Number((price * 100).toFixed(2));
+const stageStatus = (status: string) => ({
+  filled: "Filled", resting: "Resting", confirming: "Awaiting confirmation", planned: "Awaiting order",
+  halftime: "Retained for halftime", hold_through_game: "Held through the game",
+  fixed_target: "High target", trailing: "Trailing exit rules",
+}[status] ?? status.replaceAll("_", " "));
 export default function App() {
   const [page, setPage] = useState<Page>("Overview"),
     [data, setData] = useState<Dashboard | null>(null),
@@ -337,7 +343,7 @@ export default function App() {
                         <div>
                           <span className="step-no">01 / ENTER</span>
                           <strong>
-                            {(d.strategy?.min_entry_price ?? .01) * 100}–{(d.strategy?.max_entry_price ?? .10) * 100}<span>¢</span>
+                            {dollarCents(d.strategy?.min_entry_price ?? .01)}–{dollarCents(d.strategy?.max_entry_price ?? .10)}<span>¢</span>
                           </strong>
                           <p>
                             Buy {d.strategy?.entry_window_start_minutes ?? 60}–{d.strategy?.entry_window_end_minutes ?? 5} minutes
@@ -820,7 +826,7 @@ function PositionCard({ position: p, performance: h, practice }: {
           <tbody>{p.ladder.map(level => <tr key={level.id}>
             <td>{level.label}</td><td>{level.targetPrice === null ? "Runner exit rules" : cents(level.targetPrice)}</td>
             <td>{level.quantity}</td><td>{level.soldQuantity}</td><td>{level.remainingQuantity}</td>
-            <td><span>{level.status}</span>{level.orderIds.length > 0 && <small title={level.orderIds.join(", ")}>{level.orderIds.length} order{level.orderIds.length === 1 ? "" : "s"} recorded</small>}</td>
+            <td><span>{stageStatus(level.status)}</span>{level.orderIds.length > 0 && <small title={level.orderIds.join(", ")}>{level.orderIds.length} order{level.orderIds.length === 1 ? "" : "s"} recorded</small>}</td>
           </tr>)}</tbody>
         </table></div>
       </div>}
@@ -1063,8 +1069,8 @@ function StrategyEditor({ config, perGame, busy, act }: {
       } catch { setValidation("The advanced configuration is not valid JSON. Check commas, quotes, and brackets."); }
     }}>
       <div className="strategy-form-grid">
-        <NumberField label="Lowest entry price (¢)" min={1} max={10} value={draft.min_entry_price * 100} change={value => change("min_entry_price", (value ?? 0) / 100)} />
-        <NumberField label="Highest entry price (¢)" min={1} max={10} value={draft.max_entry_price * 100} change={value => change("max_entry_price", (value ?? 0) / 100)} />
+        <NumberField label="Lowest entry price (¢)" min={1} max={10} value={dollarCents(draft.min_entry_price)} change={value => change("min_entry_price", (value ?? 0) / 100)} />
+        <NumberField label="Highest entry price (¢)" min={1} max={10} value={dollarCents(draft.max_entry_price)} change={value => change("max_entry_price", (value ?? 0) / 100)} />
         <NumberField label="Strategy maximum per game ($)" min={.01} value={draft.max_position_cost} change={value => change("max_position_cost", value)} hint={`Leave blank to inherit ${money(perGame)}. This setting can only lower your existing game budget; fees count toward it.`} />
         <NumberField label="Maximum simultaneous positions" min={1} step={1} value={draft.max_simultaneous_positions} change={value => change("max_simultaneous_positions", value)} hint="Leave blank to use your existing dollar exposure limit." />
         <NumberField label="Start buying minutes before kickoff" min={1} step={1} value={draft.entry_window_start_minutes} change={value => change("entry_window_start_minutes", value ?? 60)} />
@@ -1080,9 +1086,9 @@ function StrategyEditor({ config, perGame, busy, act }: {
             onChange={event => levelChange(index, event.target.value === "runner" ? { fraction: level.fraction, runner: true } : event.target.value === "absolute" ? { fraction: level.fraction, absolute_price: .03, min_absolute_gain: level.min_absolute_gain } : { fraction: level.fraction, entry_multiple: 2, min_absolute_gain: level.min_absolute_gain })}>
             <option value="multiple">Multiple of entry</option><option value="absolute">Fixed price in cents</option><option value="runner">Runner portion</option></select></label>
           {level.runner ? <div className="runner-label">Uses runner exit rules below.</div> : <>
-            {level.absolute_price !== undefined && level.entry_multiple === undefined ? <NumberField label={`Stage ${index + 1} target (¢)`} min={.01} max={99.99} value={level.absolute_price * 100} change={value => levelChange(index, { ...level, absolute_price: (value ?? 0) / 100 })} />
+            {level.absolute_price !== undefined && level.entry_multiple === undefined ? <NumberField label={`Stage ${index + 1} target (¢)`} min={.01} max={99.99} value={dollarCents(level.absolute_price)} change={value => levelChange(index, { ...level, absolute_price: (value ?? 0) / 100 })} />
               : <NumberField label={`Stage ${index + 1} entry multiple (×)`} min={1.01} value={level.entry_multiple ?? 2} change={value => levelChange(index, { ...level, entry_multiple: value ?? 0 })} />}
-            <NumberField label={`Stage ${index + 1} minimum gain (¢)`} value={level.min_absolute_gain === undefined ? null : level.min_absolute_gain * 100} change={value => levelChange(index, { ...level, min_absolute_gain: value === null ? undefined : value / 100 })} />
+            <NumberField label={`Stage ${index + 1} minimum gain (¢)`} value={level.min_absolute_gain === undefined ? null : dollarCents(level.min_absolute_gain)} change={value => levelChange(index, { ...level, min_absolute_gain: value === null ? undefined : value / 100 })} />
           </>}
           <button type="button" className="remove-stage" aria-label={`Remove stage ${index + 1}`} disabled={draft.take_profit_levels.length === 1} onClick={() => change("take_profit_levels", draft.take_profit_levels.filter((_level, i) => i !== index))}><X size={17} /></button>
         </div>)}
@@ -1095,7 +1101,7 @@ function StrategyEditor({ config, perGame, busy, act }: {
         <label className="field">Halftime exit behavior<select value={draft.halftime_exit_mode} onChange={event => change("halftime_exit_mode", event.target.value as StrategyConfig["halftime_exit_mode"])}>
           <option value="marketable_limit">Limit through available buyers</option><option value="best_bid">Limit at the best bid</option><option value="aggressive_limit">Limit at the configured floor</option><option value="leave_open">Cancel targets and leave open</option></select><small>Profit orders are canceled and reconciled before the remaining exit is placed.</small></label>
         <NumberField label="Exit when seconds remain in Q2" step={1} max={900} value={draft.halftime_exit_seconds_remaining} change={value => change("halftime_exit_seconds_remaining", value ?? 0)} />
-        <NumberField label="Halftime lowest sell price (¢)" min={.01} max={99.99} value={draft.halftime_limit_price * 100} change={value => change("halftime_limit_price", (value ?? 1) / 100)} />
+        <NumberField label="Halftime lowest sell price (¢)" min={.01} max={99.99} value={dollarCents(draft.halftime_limit_price)} change={value => change("halftime_limit_price", (value ?? 1) / 100)} />
       </div>
       <div className="strategy-toggles">
         <label className="check-label"><input type="checkbox" checked={draft.halftime_exit_enabled} onChange={event => change("halftime_exit_enabled", event.target.checked)} />Enable the first-half time exit</label>
@@ -1129,7 +1135,7 @@ function BucketAnalytics({ data }: { data: Dashboard }) {
           {view === "reach" ? <><td>{bucket.firstHalfObservedTrades} / {bucket.completedFirstHalfTrades}</td><td>{bucket.reachSampleTrades}</td>{(["1.5x", "2x", "3x", "5x", "+1c", "+2c", "+3c"] as const).map(level => <td key={level}>{percent(bucket.reachingPercent[level])}</td>)}<td>{cents(bucket.averageMaximumFirstHalfBid)}</td><td>{cents(bucket.averageMaximumFirstHalfPrice)}</td></>
             : <><td>{bucket.closedTrades} / {bucket.closedTradesWithResults}</td><td>{percent(bucket.averageRealizedReturn, true)}</td><td>{percent(bucket.medianRealizedReturn, true)}</td><td>{moneyMicros(bucket.totalPnlMicros)}</td><td>{percent(bucket.winRatePercent)}</td><td>{moneyMicros(bucket.averageWinnerMicros)}</td><td>{moneyMicros(bucket.averageLoserMicros)}</td><td>{moneyMicros(bucket.feesMicros)}</td><td>{moneyMicros(bucket.maximumDrawdownMicros)}</td></>}
         </tr>)}</tbody></table></div>
-      <div className="bucket-notes"><p><strong>Read the sample size first.</strong> Observed / ended counts positions with first-half observations and a confirmed halftime boundary. A dash means the metric is unavailable. Intermittent quotes can miss a brief price move.</p>
+      <div className="bucket-notes"><p><strong>Scroll the table sideways to see every metric.</strong> A dash means the metric is unavailable.</p><p><strong>Read the sample size first.</strong> Observed / ended counts positions with first-half observations and a confirmed halftime boundary. Intermittent quotes can miss a brief price move.</p>
         <p>{report.basis.price} {report.basis.reach}</p><p>{report.basis.returns} {report.basis.drawdown}</p>
         {report.unbucketedTrades > 0 && <p>{report.unbucketedTrades} trades could not be assigned to a 1¢–10¢ entry bucket.</p>}
         <p>Practice matching uses visible bid depth and estimated fees. It cannot reproduce exchange queue priority or promise real fills.</p></div>
