@@ -1,0 +1,33 @@
+name: Check and build
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Node 24 / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - run: npm run build
+      - name: Install Chromium for browser checks
+        if: runner.os == 'Linux'
+        run: npx playwright install --with-deps chromium
+      - name: Check the dashboard in a browser
+        if: runner.os == 'Linux'
+        run: npm run test:browser
