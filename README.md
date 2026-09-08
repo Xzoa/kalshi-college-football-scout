@@ -129,7 +129,7 @@ The intended private source repository is **Xzoa/kalshi-college-football-scout**
 
 - Windows: production build, TypeScript checks, 75 backend tests, and 4 Chromium browser tests passed. The actual launcher was exercised with the bundled runtime, including dependency installation and startup.
 - Public Kalshi data: discovered 478 game-winner markets and parsed real order books, fractional depth, pregame clocks, exchange status, and fee metadata. No account order was placed.
-- Linux: the shared code, shell launcher, and Ubuntu CI job are included. Linux execution has not yet been verified; this computer has no installed WSL or Docker runtime.
+- Windows and Linux CI: type checks, all 75 backend tests, and production builds passed on both platforms. The 4 browser tests also passed on Ubuntu. [Verified GitHub Actions run](https://github.com/Xzoa/kalshi-college-football-scout/actions/runs/34234757023).
 - Live trading: implemented and tested with simulated exchange responses. Authenticated account checks and real-money execution were not tested. Readiness checks remain enforced.
 - GitHub: the source is kept in the private [Xzoa/kalshi-college-football-scout](https://github.com/Xzoa/kalshi-college-football-scout) repository. Local account data and credentials are excluded.
 
