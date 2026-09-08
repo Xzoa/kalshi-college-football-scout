@@ -1,4 +1,8 @@
-export type Page = "Overview" | "Games" | "Positions" | "History" | "Settings";
+import type { StrategyConfig } from "../server/strategy-config.ts";
+import type { TradeJournal } from "../server/trade-journal.ts";
+import type { BucketAnalytics } from "../server/bucket-analytics.ts";
+export type { StrategyConfig };
+export type Page = "Overview" | "Games" | "Positions" | "Analytics" | "History" | "Settings";
 export interface GameView {
   id: string;
   ticker: string;
@@ -26,6 +30,10 @@ export interface PositionView {
   value: number | null;
   status: string;
   openedAt: number;
+  ladder?: { id: string; index: number; label: string; targetPrice: number | null;
+    quantity: number; soldQuantity: number; remainingQuantity: number; orderIds: string[]; status: string }[];
+  journal?: TradeJournal;
+  finalState?: string;
 }
 export interface FeedHealth {
   state: "disabled" | "idle" | "connecting" | "syncing" | "live" | "reconnecting" | "stopped";
@@ -92,6 +100,8 @@ export interface PerformanceSummary {
 export interface Dashboard {
   mode: "practice" | "live";
   paused: boolean;
+  strategy?: StrategyConfig;
+  bucketAnalytics?: BucketAnalytics;
   settings: {
     perGame: number;
     totalExposure: number;
