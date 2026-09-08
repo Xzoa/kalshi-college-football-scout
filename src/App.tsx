@@ -1,0 +1,1091 @@
+import { useEffect, useState } from "react";
+import {
+  ArrowDownLeft,
+  ArrowRight,
+  ArrowUpRight,
+  BookOpen,
+  Check,
+  CheckCircle2,
+  ChevronRight,
+  CircleHelp,
+  CirclePause,
+  Clock3,
+  ExternalLink,
+  Flag,
+  FlaskConical,
+  Gauge,
+  History,
+  LayoutDashboard,
+  LoaderCircle,
+  Play,
+  Radio,
+  Search,
+  Settings2,
+  ShieldCheck,
+  SlidersHorizontal,
+  Wallet,
+  X,
+  AlertCircle,
+} from "lucide-react";
+import {
+  cents,
+  money,
+  request,
+  type Dashboard,
+  type Page,
+  type GameView,
+} from "./api";
+
+const pages: { name: Page; icon: typeof Gauge }[] = [
+  { name: "Overview", icon: LayoutDashboard },
+  { name: "Games", icon: Flag },
+  { name: "Positions", icon: Wallet },
+  { name: "History", icon: History },
+  { name: "Settings", icon: SlidersHorizontal },
+];
+function time(ms: number) {
+  return new Date(ms).toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+export default function App() {
+  const [page, setPage] = useState<Page>("Overview"),
+    [data, setData] = useState<Dashboard | null>(null),
+    [error, setError] = useState(""),
+    [notice, setNotice] = useState(""),
+    [busy, setBusy] = useState(false),
+    [example, setExample] = useState(false),
+    [confirm, setConfirm] = useState<"close" | "live" | null>(null),
+    [phrase, setPhrase] = useState("");
+  async function refresh() {
+    try {
+      setData(await request<Dashboard>("state"));
+      setError("");
+    } catch (e) {
+      setError(
+        (e as Error).message ||
+          "Cannot reach Scout. Keep the launcher running.",
+      );
+    }
+  }
+  useEffect(() => {
+    void refresh();
+    const t = setInterval(() => void refresh(), 5000);
+    return () => clearInterval(t);
+  }, []);
+  async function act(path: string, body: unknown, message: string) {
+    setBusy(true);
+    setNotice("");
+    try {
+      await request(path, body, data?.csrf);
+      await refresh();
+      setNotice(message);
+      setConfirm(null);
+      setPhrase("");
+    } catch (e) {
+      setNotice((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  const d = data;
+  return (
+    <div className="shell">
+      <aside className="sidebar">
+        <a
+          className="brand"
+          href="#"
+          onClick={(e) => {
+            e.preventDefault();
+            setPage("Overview");
+          }}
+        >
+          <span className="brand-symbol">
+            F<span>H</span>
+          </span>
+          <span>
+            first half<span className="brand-sub">COLLEGE FOOTBALL SCOUT</span>
+          </span>
+        </a>
+        <div className="workspace-label">YOUR WORKSPACE</div>
+        <nav aria-label="Main navigation">
+          {pages.map(({ name, icon: Icon }) => (
+            <button
+              key={name}
+              className={page === name ? "nav-item active" : "nav-item"}
+              onClick={() => setPage(name)}
+            >
+              <Icon size={19} />
+              {name}
+              {name === "Positions" && !!d?.positions.length && (
+                <span className="nav-count">{d.positions.length}</span>
+              )}
+            </button>
+          ))}
+        </nav>
+        <div className="sidebar-bottom">
+          <div className="practice-note">
+            <FlaskConical size={20} />
+            <strong>
+              {d?.mode === "live" ? "Live trading" : "Room to practice"}
+            </strong>
+            <p>
+              {d?.mode === "live"
+                ? "Your rules are connected to real funds. Check positions and connection health."
+                : "Real market data. Simulated money. Learn how your rules behave."}
+            </p>
+          </div>
+          <button className="help-link" onClick={() => setExample(true)}>
+            <CircleHelp size={17} />
+            How the strategy works
+            <ArrowUpRight size={15} />
+          </button>
+          <div className="local-tag">
+            <span className="dot" />
+            Running on your computer
+          </div>
+        </div>
+      </aside>
+      <main>
+        <header className="topbar">
+          <span>
+            Workspace <ChevronRight size={14} /> <strong>{page}</strong>
+          </span>
+          <div className="top-actions">
+            <span className={`mode-pill ${d?.mode === "live" ? "live" : ""}`}>
+              <FlaskConical size={14} />
+              {d?.mode === "live" ? "LIVE MONEY" : "PRACTICE MODE"}
+            </span>
+            <button
+              className="avatar"
+              onClick={() => setPage("Settings")}
+              aria-label="Open settings"
+            >
+              <Settings2 size={19} />
+            </button>
+          </div>
+        </header>
+        <div className="content">
+          {error && (
+            <div role="alert" className="alert danger">
+              <AlertCircle size={20} />
+              <div>
+                <strong>Connection interrupted</strong>
+                <p>{error} Trading cannot continue while the app is offline.</p>
+              </div>
+              <button onClick={() => void refresh()}>Retry</button>
+            </div>
+          )}
+          {notice && (
+            <div role="status" className="alert">
+              <CheckCircle2 size={19} />
+              <span>{notice}</span>
+              <button
+                aria-label="Dismiss message"
+                onClick={() => setNotice("")}
+              >
+                <X size={17} />
+              </button>
+            </div>
+          )}
+          {!d ? (
+            <div className="loading">
+              <LoaderCircle className="spin" />
+              Connecting to your workspace…
+            </div>
+          ) : (
+            <>
+              <div className="page-heading">
+                <div>
+                  <div className="eyebrow">COLLEGE FOOTBALL / GAME WINNERS</div>
+                  <h1>
+                    {page === "Overview"
+                      ? "Your first-half game plan."
+                      : page === "Games"
+                        ? "Find your next opportunity."
+                        : page === "Positions"
+                          ? "Every position, in view."
+                          : page === "History"
+                            ? "Know what happened."
+                            : "Make it your game plan."}
+                  </h1>
+                  <p>
+                    {page === "Overview"
+                      ? "Small entries. Clear targets. A planned exit."
+                      : page === "Games"
+                        ? "Available prices and a plain-language reason for every decision."
+                        : page === "Positions"
+                          ? "Follow your entries, targets, and outstanding exits."
+                          : page === "History"
+                            ? "A record of decisions, fills, and results after fees."
+                            : "Start with practice. Connect your account when you’re ready."}
+                  </p>
+                </div>
+                <div className="heading-actions">
+                  {page !== "Settings" && (
+                    <button
+                      disabled={busy}
+                      className={d.paused ? "btn primary" : "btn secondary"}
+                      onClick={() =>
+                        void act(
+                          "control",
+                          { action: d.paused ? "resume" : "pause" },
+                          d.paused
+                            ? "Scouting started. Games must meet every rule before a purchase."
+                            : "New purchases paused. Existing positions remain managed.",
+                        )
+                      }
+                    >
+                      {busy ? (
+                        <LoaderCircle className="spin" size={17} />
+                      ) : d.paused ? (
+                        <Play size={16} />
+                      ) : (
+                        <CirclePause size={17} />
+                      )}{" "}
+                      {d.paused ? "Start scouting" : "Pause new buys"}
+                    </button>
+                  )}
+                </div>
+              </div>
+              {d.mode === "live" && (
+                <div className="live-banner">
+                  <Radio size={18} />
+                  Live money is enabled. Purchases and sales use your Kalshi
+                  account.
+                </div>
+              )}
+              {d.entryNotice && (
+                <div className="alert">
+                  <ShieldCheck size={19} />
+                  <span>{d.entryNotice}</span>
+                </div>
+              )}
+              {d.unresolved > 0 && (
+                <div className="alert danger">
+                  <AlertCircle />
+                  <div>
+                    <strong>
+                      {d.unresolved} order{d.unresolved !== 1 ? "s" : ""}{" "}
+                      awaiting confirmation
+                    </strong>
+                    <p>
+                      Scout is checking the exchange before allowing further
+                      orders. Funds remain reserved.
+                    </p>
+                  </div>
+                </div>
+              )}
+              {page === "Overview" && (
+                <>
+                  <div className="metrics">
+                    <Metric
+                      label="Money committed"
+                      value={money(d.metrics.committed)}
+                      detail={`of ${money(d.settings.totalExposure)} maximum`}
+                      icon={Wallet}
+                    />
+                    <Metric
+                      label="Net result"
+                      value={money(d.metrics.realized)}
+                      detail={
+                        d.mode === "practice"
+                          ? "Simulated, after estimated fees"
+                          : "Realized, after exchange fees"
+                      }
+                      icon={ArrowUpRight}
+                    />
+                    <Metric
+                      label="Open positions"
+                      value={String(d.positions.length).padStart(2, "0")}
+                      detail={`${d.metrics.trades} completed ${d.mode === "practice" ? "practice " : ""}trades`}
+                      icon={Flag}
+                    />
+                    <Metric
+                      label="Today's result"
+                      value={money(d.metrics.today)}
+                      detail={`${money(d.settings.dailyLoss)} daily loss limit`}
+                      icon={ShieldCheck}
+                    />
+                  </div>
+                  <div className="overview-grid">
+                    <section className="strategy-card">
+                      <div className="strategy-title">
+                        <span className="eyebrow">THE FIRST-HALF STRATEGY</span>
+                        <span className="small-tag">YOUR RULES</span>
+                      </div>
+                      <h2>
+                        Buy low. Catch a jump.
+                        <br />
+                        Leave before halftime.
+                      </h2>
+                      <div className="rule-steps">
+                        <div>
+                          <span className="step-no">01 / ENTER</span>
+                          <strong>
+                            &lt; 10<span>¢</span>
+                          </strong>
+                          <p>
+                            Buy 60–5 minutes
+                            <br />
+                            before kickoff
+                          </p>
+                        </div>
+                        <ArrowRight size={21} />
+                        <div>
+                          <span className="step-no">02 / TARGET</span>
+                          <strong>
+                            2<span>×</span>
+                          </strong>
+                          <p>
+                            Sell when the entry
+                            <br />
+                            price doubles
+                          </p>
+                        </div>
+                        <ArrowRight size={21} />
+                        <div>
+                          <span className="step-no">03 / EXIT</span>
+                          <strong>2:00</strong>
+                          <p>
+                            Attempt to exit with
+                            <br />2 minutes left in Q2
+                          </p>
+                        </div>
+                      </div>
+                      <div className="strategy-footer">
+                        <span>
+                          <ShieldCheck size={16} />
+                          {money(d.settings.perGame)} maximum per game
+                        </span>
+                        <button onClick={() => setExample(true)}>
+                          See an example <ArrowUpRight size={15} />
+                        </button>
+                      </div>
+                    </section>
+                    <section className="panel watch-panel">
+                      <div className="section-top">
+                        <h2>Scout status</h2>
+                        <span
+                          className={`status-pill ${d.paused ? "neutral" : ""}`}
+                        >
+                          <span className="dot" />
+                          {d.paused ? "Paused" : "Watching"}
+                        </span>
+                      </div>
+                      <StatusLine
+                        icon={Radio}
+                        label="Market connection"
+                        text={d.health.market}
+                      />
+                      <StatusLine
+                        icon={Clock3}
+                        label="Game-clock coverage"
+                        text={d.health.clock}
+                      />
+                      <StatusLine
+                        icon={Search}
+                        label="Last scan"
+                        text={
+                          d.health.lastScan
+                            ? time(d.health.lastScan)
+                            : "Waiting for first scan"
+                        }
+                      />
+                      <div className="scan-note">
+                        {d.health.error ||
+                          (d.paused
+                            ? "Start scouting to allow practice purchases. Your rules stay in place."
+                            : "Only games meeting every rule can be purchased. No match? Scout keeps watching.")}
+                      </div>
+                      <button
+                        className="text-button"
+                        onClick={() => setPage("Settings")}
+                      >
+                        View connection details <ArrowRight size={16} />
+                      </button>
+                    </section>
+                  </div>
+                  <section className="panel">
+                    <div className="section-top">
+                      <div>
+                        <h2>
+                          On the radar{" "}
+                          <span className="count">{d.games.length}</span>
+                        </h2>
+                        <p>Game-winner markets available to scout</p>
+                      </div>
+                      <button
+                        className="text-button"
+                        onClick={() => setPage("Games")}
+                      >
+                        All games <ArrowRight size={16} />
+                      </button>
+                    </div>
+                    <Games games={d.games.slice(0, 5)} />
+                  </section>
+                  <div className="bottom-note">
+                    <BookOpen size={17} />
+                    <span>
+                      A price of 7¢ is a market price, not a verified 7% chance
+                      of winning. Sales need an available buyer.
+                    </span>
+                    <button onClick={() => setExample(true)}>
+                      Learn the basics
+                    </button>
+                  </div>
+                </>
+              )}
+              {page === "Games" && <GamePage games={d.games} />}
+              {page === "Positions" && (
+                <section className="panel">
+                  <div className="section-top">
+                    <div>
+                      <h2>Open positions</h2>
+                      <p>
+                        {d.mode === "practice"
+                          ? "Practice positions use simulated funds."
+                          : "Only positions opened by Scout appear here."}
+                      </p>
+                    </div>
+                    <button
+                      className="btn secondary"
+                      disabled={!d.positions.length || busy}
+                      onClick={() => setConfirm("close")}
+                    >
+                      <ArrowDownLeft size={17} />
+                      Close positions
+                    </button>
+                  </div>
+                  {!d.positions.length ? (
+                    <Empty
+                      icon={Wallet}
+                      title="No open positions"
+                      text="When a game meets your entry rules, its position and exit target appear here."
+                    />
+                  ) : (
+                    <div className="table-scroll">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Team / Game</th>
+                            <th>Contracts</th>
+                            <th>Entry</th>
+                            <th>Target</th>
+                            <th>Available bid</th>
+                            <th>Cost + fees</th>
+                            <th>Exit status</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {d.positions.map((p) => (
+                            <tr key={p.id}>
+                              <td>
+                                <strong>{p.team}</strong>
+                                <small>{p.title}</small>
+                              </td>
+                              <td>{p.quantity}</td>
+                              <td>{cents(p.entry)}</td>
+                              <td className="price">{cents(p.target)}</td>
+                              <td>{cents(p.bid)}</td>
+                              <td>{money(p.cost)}</td>
+                              <td>
+                                <span className="reason">{p.status}</span>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                  <div className="panel-foot">
+                    A sale can fill partially or remain unfilled. Scout keeps
+                    the remaining position visible and retries exits.
+                  </div>
+                </section>
+              )}
+              {page === "History" && (
+                <section className="panel">
+                  <div className="section-top">
+                    <div>
+                      <h2>Activity log</h2>
+                      <p>
+                        Latest 300 records · all times shown in your browser’s
+                        timezone
+                      </p>
+                    </div>
+                    <span className="small-tag light">
+                      {d.mode.toUpperCase()}
+                    </span>
+                  </div>
+                  {!d.history.length ? (
+                    <Empty
+                      icon={History}
+                      title="A fresh start"
+                      text="Your decisions and results will appear here once you start scouting."
+                    />
+                  ) : (
+                    <div className="activity-list">
+                      {d.history.map((h, i) => (
+                        <div className="activity" key={h.id || i}>
+                          <span className="activity-icon">
+                            {h.kind === "buy" ? (
+                              <ArrowDownLeft size={18} />
+                            ) : h.kind === "sell" ? (
+                              <ArrowUpRight size={18} />
+                            ) : (
+                              <Clock3 size={18} />
+                            )}
+                          </span>
+                          <div>
+                            <strong>{h.title}</strong>
+                            <p>{h.detail}</p>
+                            <small>{time(h.at)}</small>
+                          </div>
+                          {h.netMicros !== undefined && (
+                            <strong
+                              className={
+                                h.netMicros >= 0 ? "positive" : "negative"
+                              }
+                            >
+                              {money(h.netMicros / 100)}
+                            </strong>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              )}
+              {page === "Settings" && (
+                <SettingsPanel
+                  data={d}
+                  busy={busy}
+                  act={act}
+                  onLive={() => {
+                    setPhrase("");
+                    setConfirm("live");
+                  }}
+                />
+              )}
+              <footer>
+                <span>
+                  First Half <span className="footer-slash">/</span> Your
+                  personal market scout
+                </span>
+                <span>Keep the launcher running and your computer awake.</span>
+              </footer>
+            </>
+          )}
+        </div>
+      </main>
+      {example && (
+        <div className="modal-backdrop" onClick={() => setExample(false)}>
+          <section
+            className="modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="example-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              className="modal-close"
+              aria-label="Close example"
+              onClick={() => setExample(false)}
+            >
+              <X />
+            </button>
+            <span className="eyebrow">
+              ILLUSTRATIVE EXAMPLE · NO ORDER IS PLACED
+            </span>
+            <h2 id="example-title">From kickoff to cash-out.</h2>
+            <p>
+              Imagine a team’s win contract is available for 7¢ before kickoff.
+            </p>
+            <div className="example-flow">
+              <div>
+                <span>BEFORE KICKOFF</span>
+                <strong>Buy at 7¢</strong>
+                <p>
+                  Only available contracts count. Fees fit inside your $5 game
+                  budget.
+                </p>
+              </div>
+              <div>
+                <span>FIRST HALF</span>
+                <strong>Target 14¢</strong>
+                <p>
+                  A bid at twice your entry can trigger a sale, provided the
+                  trade is profitable after fees.
+                </p>
+              </div>
+              <div>
+                <span>Q2 · 2:00 LEFT</span>
+                <strong>Time to exit</strong>
+                <p>
+                  If the target never arrives, attempt to sell at available
+                  bids—even below the entry price.
+                </p>
+              </div>
+            </div>
+            <div className="callout">
+              Doubling the price does not double your net money after fees.
+              There may be no buyer, and the entire purchase cost can be lost.
+            </div>
+            <button className="btn primary" onClick={() => setExample(false)}>
+              Got it <Check size={17} />
+            </button>
+          </section>
+        </div>
+      )}
+      {confirm && (
+        <div className="modal-backdrop">
+          <section
+            className="modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="confirm-title"
+          >
+            <button
+              className="modal-close"
+              aria-label="Cancel"
+              onClick={() => setConfirm(null)}
+            >
+              <X />
+            </button>
+            <span className="eyebrow">
+              {confirm === "live" ? "REAL MONEY" : "POSITION MANAGEMENT"}
+            </span>
+            <h2 id="confirm-title">
+              {confirm === "live"
+                ? "Enable live trading?"
+                : "Attempt to close every position?"}
+            </h2>
+            <p>
+              {confirm === "live"
+                ? `Scout will use your Kalshi account, with ${money(d?.settings.perGame || 0)} per game and ${money(d?.settings.totalExposure || 0)} total exposure. Purchases remain paused until you press Start scouting.`
+                : "Scout will pause new purchases and attempt to sell at available bids. This can realize a loss. Unfilled contracts remain open and will be retried."}
+            </p>
+            {confirm === "live" && (
+              <label className="field">
+                Type ENABLE LIVE to confirm
+                <input
+                  value={phrase}
+                  onChange={(e) => setPhrase(e.target.value)}
+                  autoComplete="off"
+                />
+              </label>
+            )}
+            <div className="modal-actions">
+              <button
+                className="btn secondary"
+                onClick={() => setConfirm(null)}
+              >
+                Cancel
+              </button>
+              <button
+                className="btn primary"
+                disabled={
+                  busy || (confirm === "live" && phrase !== "ENABLE LIVE")
+                }
+                onClick={() =>
+                  void act(
+                    confirm === "live" ? "mode" : "control",
+                    confirm === "live"
+                      ? { mode: "live", confirmation: phrase }
+                      : { action: "close" },
+                    confirm === "live"
+                      ? "Live mode enabled. Review your limits, then start scouting."
+                      : "Exit attempts requested. Check Positions for remaining contracts.",
+                  )
+                }
+              >
+                {busy
+                  ? "Working…"
+                  : confirm === "live"
+                    ? "Enable live mode"
+                    : "Close positions"}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+    </div>
+  );
+}
+function Metric({
+  label,
+  value,
+  detail,
+  icon: Icon,
+}: {
+  label: string;
+  value: string;
+  detail: string;
+  icon: typeof Gauge;
+}) {
+  return (
+    <section className="metric">
+      <div>
+        {label}
+        <Icon size={18} />
+      </div>
+      <strong>{value}</strong>
+      <p>{detail}</p>
+    </section>
+  );
+}
+function StatusLine({
+  icon: Icon,
+  label,
+  text,
+}: {
+  icon: typeof Gauge;
+  label: string;
+  text: string;
+}) {
+  return (
+    <div className="status-line">
+      <Icon size={18} />
+      <div>
+        <span>{label}</span>
+        <strong>{text}</strong>
+      </div>
+    </div>
+  );
+}
+function Empty({
+  icon: Icon,
+  title,
+  text,
+}: {
+  icon: typeof Gauge;
+  title: string;
+  text: string;
+}) {
+  return (
+    <div className="empty">
+      <span>
+        <Icon size={26} />
+      </span>
+      <h3>{title}</h3>
+      <p>{text}</p>
+    </div>
+  );
+}
+function Games({ games }: { games: GameView[] }) {
+  return !games.length ? (
+    <Empty
+      icon={Search}
+      title="Waiting for the next matchup"
+      text="Scout checks Kalshi for open college-football game-winner markets. No matching games are available in this view yet."
+    />
+  ) : (
+    <div className="table-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Team / Matchup</th>
+            <th>Kickoff</th>
+            <th>Buy price</th>
+            <th>Sell price</th>
+            <th>Scout decision</th>
+          </tr>
+        </thead>
+        <tbody>
+          {games.map((g) => (
+            <tr key={g.ticker}>
+              <td>
+                <div className="team-cell">
+                  <span className="team-mark">
+                    {g.team.substring(0, 2).toUpperCase()}
+                  </span>
+                  <div>
+                    <strong>{g.team}</strong>
+                    <small>{g.title}</small>
+                  </div>
+                </div>
+              </td>
+              <td>
+                {time(g.kickoffAt)}
+                <small>{g.clock || g.status}</small>
+              </td>
+              <td className={g.ask !== null && g.ask < 1000 ? "price" : ""}>
+                {cents(g.ask)}
+                {g.indicative && <small>Indicative</small>}
+              </td>
+              <td>
+                {cents(g.bid)}
+                {g.indicative && <small>Indicative</small>}
+              </td>
+              <td>
+                <span className={`decision ${g.eligible ? "eligible" : ""}`}>
+                  {g.eligible ? (
+                    <CheckCircle2 size={14} />
+                  ) : (
+                    <Clock3 size={14} />
+                  )}{" "}
+                  {g.eligible ? "Meets entry rules" : "Watching"}
+                </span>
+                <small className="reason">{g.reason}</small>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+function GamePage({ games }: { games: GameView[] }) {
+  const [query, setQuery] = useState(""),
+    [eligible, setEligible] = useState(false);
+  return (
+    <section className="panel">
+      <div className="section-top">
+        <h2>
+          Game-winner markets <span className="count">{games.length}</span>
+        </h2>
+        <div className="filter-row">
+          <label className="search">
+            <Search size={17} />
+            <input
+              aria-label="Search games"
+              placeholder="Find a team"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </label>
+          <label className="check-label">
+            <input
+              type="checkbox"
+              checked={eligible}
+              onChange={(e) => setEligible(e.target.checked)}
+            />
+            Meets rules
+          </label>
+        </div>
+      </div>
+      <Games
+        games={games.filter(
+          (g) =>
+            (!eligible || g.eligible) &&
+            `${g.team} ${g.title}`.toLowerCase().includes(query.toLowerCase()),
+        )}
+      />
+    </section>
+  );
+}
+function SettingsPanel({
+  data: d,
+  busy,
+  act,
+  onLive,
+}: {
+  data: Dashboard;
+  busy: boolean;
+  act: (path: string, body: unknown, message: string) => Promise<void>;
+  onLive: () => void;
+}) {
+  const [game, setGame] = useState(String(d.settings.perGame / 10000)),
+    [total, setTotal] = useState(String(d.settings.totalExposure / 10000)),
+    [loss, setLoss] = useState(String(d.settings.dailyLoss / 10000)),
+    [zone, setZone] = useState(d.settings.timezone),
+    [key, setKey] = useState(""),
+    [path, setPath] = useState("");
+  return (
+    <div className="settings-grid">
+      <section className="panel settings-card">
+        <span className="eyebrow">01 / YOUR LIMITS</span>
+        <h2>Keep the stakes comfortable.</h2>
+        <p>
+          Limits include purchase fees. Lowering a limit pauses new purchases
+          when existing exposure is above it.
+        </p>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void act(
+              "settings",
+              {
+                perGame: Number(game) * 10000,
+                totalExposure: Number(total) * 10000,
+                dailyLoss: Number(loss) * 10000,
+                timezone: zone,
+              },
+              "Trading limits saved.",
+            );
+          }}
+        >
+          <div className="field-pair">
+            <label className="field">
+              Maximum per game ($)
+              <input
+                type="number"
+                min="0.01"
+                step="0.01"
+                required
+                value={game}
+                onChange={(e) => setGame(e.target.value)}
+              />
+            </label>
+            <label className="field">
+              Total open exposure ($)
+              <input
+                type="number"
+                min="0.01"
+                step="0.01"
+                required
+                value={total}
+                onChange={(e) => setTotal(e.target.value)}
+              />
+            </label>
+          </div>
+          <label className="field">
+            Stop new buys after this daily loss ($)
+            <input
+              type="number"
+              min="0.01"
+              step="0.01"
+              required
+              value={loss}
+              onChange={(e) => setLoss(e.target.value)}
+            />
+            <small>
+              Realized net losses; this does not guarantee a maximum loss on
+              positions already open.
+            </small>
+          </label>
+          <label className="field">
+            Daily reset timezone
+            <input
+              required
+              value={zone}
+              onChange={(e) => setZone(e.target.value)}
+              placeholder="America/New_York"
+            />
+          </label>
+          <button className="btn primary" disabled={busy}>
+            Save limits
+          </button>
+        </form>
+      </section>
+      <section className="panel settings-card">
+        <span className="eyebrow">02 / ACCOUNT CONNECTION</span>
+        <h2>
+          {d.keyConfigured
+            ? "Your key is configured."
+            : "Connect Kalshi when ready."}
+        </h2>
+        <p>
+          Practice uses public data. Live trading needs an API key ID and the
+          private-key file stored on this computer.
+        </p>
+        <a
+          className="text-button inline-link"
+          href="https://kalshi.com/account/profile"
+          target="_blank"
+          rel="noreferrer"
+        >
+          Open Kalshi account settings <ExternalLink size={15} />
+        </a>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void act(
+              "credentials",
+              { keyId: key, privateKeyPath: path },
+              "Account connection checked.",
+            ).then(() => {
+              setKey("");
+              setPath("");
+            });
+          }}
+        >
+          <label className="field">
+            API key ID
+            <input
+              required
+              type="password"
+              autoComplete="off"
+              value={key}
+              onChange={(e) => setKey(e.target.value)}
+            />
+          </label>
+          <label className="field">
+            Full path to your private-key file
+            <input
+              required
+              autoComplete="off"
+              value={path}
+              onChange={(e) => setPath(e.target.value)}
+              placeholder="C:\Users\you\Keys\kalshi.pem"
+            />
+            <small>
+              The key stays on this computer, outside the source-code folder.
+            </small>
+          </label>
+          <button className="btn secondary" disabled={busy}>
+            Connect & check account
+          </button>
+        </form>
+      </section>
+      <section className="panel settings-card wide">
+        <div className="section-top">
+          <div>
+            <span className="eyebrow">03 / PRACTICE TO LIVE</span>
+            <h2>Readiness checks</h2>
+            <p>Every check must pass before live mode can be enabled.</p>
+          </div>
+          <span className="mode-pill">{d.mode.toUpperCase()} MODE</span>
+        </div>
+        <div className="gates">
+          {d.gates.map((g) => (
+            <div key={g.label} className="gate">
+              {g.ok ? (
+                <CheckCircle2 className="positive" size={20} />
+              ) : (
+                <Clock3 size={20} />
+              )}
+              <div>
+                <strong>{g.label}</strong>
+                <p>{g.detail}</p>
+              </div>
+            </div>
+          ))}
+        </div>
+        <div className="live-controls">
+          <p>
+            Live purchases are automatic after you enable live mode and start
+            scouting. Scout only manages its own positions.
+          </p>
+          {d.mode === "practice" ? (
+            <button
+              className="btn primary"
+              disabled={!d.liveReady || busy}
+              onClick={onLive}
+            >
+              Review & enable live
+            </button>
+          ) : (
+            <button
+              className="btn secondary"
+              disabled={busy}
+              onClick={() =>
+                void act(
+                  "mode",
+                  { mode: "practice" },
+                  "Returned to practice mode.",
+                )
+              }
+            >
+              Return to practice
+            </button>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}
