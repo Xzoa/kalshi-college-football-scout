@@ -217,6 +217,13 @@ The intended private source repository is **Xzoa/kalshi-college-football-scout**
 
 ## Delivery verification — September 8, 2026
 
+### Scalable first-half strategy, version 1.2
+
+- Local Windows validation passed: 204 backend tests, 9 browser tests, TypeScript, production build, and the portable launcher. Startup remains paused in Practice mode with the saved risk limits unchanged.
+- Windows and Ubuntu CI passed all 204 backend tests, type checks, and builds; all 9 browser tests passed on Ubuntu. [Verified version 1.2 CI run](https://github.com/Xzoa/kalshi-college-football-scout/actions/runs/34279181677).
+- [Change report and complete file list](CHANGE_REPORT.md), [default strategy configuration](strategy.example.json), and [private draft pull request #1](https://github.com/Xzoa/kalshi-college-football-scout/pull/1).
+- Changes are isolated on `feature/scalable-first-half-ladder`. Download or clone that branch to use this version before it is merged. Stop the app and back up its external data directory before changing versions; older versions do not understand staged resting orders, so do not downgrade with live positions or working orders.
+
 ### Streaming and net-results update
 
 - Local validation: all 122 backend tests, all 6 browser tests, TypeScript checks, and the production build passed on Windows.

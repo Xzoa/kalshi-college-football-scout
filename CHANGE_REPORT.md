@@ -54,7 +54,7 @@ The Analytics page contains all ten entry-price buckets and the requested multip
 - Local Windows: 204 backend tests, 9 Chromium browser tests, TypeScript checks, production build, and the portable launcher passed.
 - Tests cover 1/2/5/10¢ entries, all ten price buckets, rounding, tiny allocation, partial entries/exits, rapid 1→10¢ moves, competing exit stages, cancellation races, no-bid markets, halftime remainders, recovery, fee precision, and unchanged-order polling.
 - Startup was checked using public Kalshi data: 478 discovered markets, ten analytics buckets, paused Practice mode, no positions, and no API key configured. No real-money order or live activation was used for testing.
-- Private GitHub Windows/Linux CI results are linked in the delivery response once complete.
+- Private GitHub CI passed on Windows and Ubuntu: all 204 backend tests, type checks, and builds; Ubuntu also passed all 9 browser tests. [Verified implementation run](https://github.com/Xzoa/kalshi-college-football-scout/actions/runs/34279181677). The isolated changes are available in [draft pull request #1](https://github.com/Xzoa/kalshi-college-football-scout/pull/1).
 
 ## Practical limits and recovery
 
