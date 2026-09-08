@@ -35,9 +35,9 @@ Spreads, point totals, player props, and season-long markets are outside the str
 
 ## Reading the dashboard
 
-- **Overview:** mode, connection health, money committed, and results.
+- **Overview:** mode, streaming/fallback health, money committed, realized results, recorded fees, completed trades, and remaining exposure.
 - **Games:** potential entries and a plain-language explanation when a game does not qualify.
-- **Positions:** entry price, target, remaining contracts, and exit progress.
+- **Positions:** entry price, target, remaining contracts, exit progress, and an estimate based on the quantity current buyers actually want. Estimated sale fees are included. A partial sale estimate never prices the rest of the position at zero.
 - **History:** decisions, orders, fills, and reasons for skipped trades during the buying window. Skips outside that window are not added to History.
 - **Settings:** strategy controls, timezone, and account setup.
 
@@ -59,6 +59,8 @@ Useful terms:
 
 Use **Settings** to enter your Kalshi API key ID and the path to its private PEM key file on this computer. Keep the PEM file outside this repository. Browser login does not supply API credentials to the program.
 
+API credentials also unlock **streaming prices in Practice mode**. This reads market updates without placing real orders. The price-feed card reports Streaming prices, Connecting, or Polling prices and explains any fallback. Without credentials, public polling remains available.
+
 Live trading stays unavailable until credentials, account reconciliation, and reliable verified game-clock coverage pass the readiness checks. Activation must be explicit in the app. Missing coverage can legitimately leave every game ineligible. No paid sports-data subscription is included, and no real-money order should be used merely to test setup.
 
 The program manages only positions it can attribute to its own orders. Existing or manually placed account positions are not automatically adopted. Review account activity in Kalshi if you place other trades in the same markets.
@@ -76,7 +78,21 @@ Treat API credentials like a password. They are stored locally outside the sourc
 
 Practice fills use available order-book depth and conservative estimated fees, including partial fills. They cannot reproduce queue priority, competition from other traders, or all live execution conditions. Whole-contract purchases can fill fractionally; Scout keeps and manages those remaining fractions.
 
-The engine uses REST polling, with a five-second pause between scan cycles. It prioritizes existing positions and rotates through up to 12 candidate markets per cycle. Requests are spaced out, and recovery backs off during failures, so busy scans can take longer. A brief price jump between scans can be missed. Indicative prices in the Games list are for scouting; an entry always requires a fresh order book.
+With API credentials, Scout subscribes to Kalshi's [streaming order books](https://docs.kalshi.com/websockets/orderbook-updates) for held positions and upcoming games (up to 250 markets, prioritizing holdings). Coherent price updates trigger a decision pass without waiting for the next scheduled scan. Bursts are combined over 75 milliseconds; actual reaction time also includes queued work, account checks, network latency, and exchange processing. Discovery runs in the background while positions are open, and exits take priority over scouting new entries.
+
+Streaming checks sequence continuity, timestamps, matching heartbeat responses, and complete snapshots. Missing updates or a disconnected stream invalidate its cached prices. Reconnection backs off and signs in again; ordinary REST price checks provide a fallback. A planned streaming order has a two-second dispatch deadline and rechecks connection validity immediately before sending. A brief price jump may still be missed, and a submitted order may not fill.
+
+Game clocks, market discovery, and account reconciliation continue through REST checks, with a five-second pause between scan cycles and longer waits during failures. Candidate checks rotate through up to 12 markets each cycle. Streaming prices do not imply a streaming game clock. Indicative prices in the Games list are for scouting; an entry always requires a fresh order book. The existing price target remains twice the average entry price, with a positive estimate after fees; smaller rises do not trigger that target.
+
+## Understanding results after fees
+
+**Realized net result** is the result of completed sales and settlements, including partial sales, after their allocated purchase cost and recorded purchase/sale fees. A position counts as one completed trade only when it has no remaining contracts and no unresolved orders. Several partial sale fills do not become several winning trades.
+
+**Fees recorded** includes fees on still-open purchases as well as sales. It therefore differs from **Fees on realized activity**, which includes only fees associated with the realized result. Practice fees and results are estimates; Live amounts come from reconciled fills. Older saved records that lack enough detail show an unavailable breakdown instead of invented values.
+
+**Open positions — estimate** is separate from realized results. Scout works through current buyer prices and quantities, subtracts estimated sale fees, and compares the available portion with its allocated purchase cost and fees. Missing buyers, stale prices, unverified fees, or unresolved orders can leave some or all of the position unpriced. That remainder remains exposure; an unavailable value is not zero. Partial fills and orders awaiting confirmation stay visible.
+
+Within a Practice session, simulated fills consume a conservative local allowance of displayed liquidity. Repeated scans, heartbeat timestamps, and changes at other price levels do not refill that allowance; additional displayed availability does. This allowance resets on restart and cannot reproduce competing orders or exact queue position. This is accounting and execution estimation, not a historical replay feature or evidence that the strategy is profitable.
 
 Once the daily loss limit is reached, new purchases remain stopped for the rest of that configured calendar day, even if later exits improve the net result. Existing positions can still lose more than the daily limit. Restarting or raising the limit does not clear that day's stop.
 
@@ -126,6 +142,15 @@ For browser tests, install Chromium with `npx playwright install chromium`, then
 The intended private source repository is **Xzoa/kalshi-college-football-scout**. Keep local databases, account exports, `.env` files, PEM keys, and logs out of commits. To update a cloned copy, stop the app, pull the latest revision, then run the launcher again. It detects dependency and source changes before starting.
 
 ## Delivery verification — September 8, 2026
+
+### Streaming and net-results update
+
+- Local validation: all 122 backend tests, all 6 browser tests, TypeScript checks, and the production build passed on Windows.
+- Added authenticated streaming with REST fallback, prioritized position decisions, and pre-dispatch revalidation. No replay feature was added.
+- Added exact net-performance breakdowns, attributed settlements, partial-fill reporting, and estimates based on available buyers. Practice and Live stay separate.
+- Streaming protocol and order handling are checked with simulated transports. No authenticated stream connection or real-money order was used to validate this update; an API key is still needed to verify the connection on your computer.
+
+### Original release
 
 - Windows: production build, TypeScript checks, 75 backend tests, and 4 Chromium browser tests passed. The actual launcher was exercised with the bundled runtime, including dependency installation and startup.
 - Public Kalshi data: discovered 478 game-winner markets and parsed real order books, fractional depth, pregame clocks, exchange status, and fee metadata. No account order was placed.
