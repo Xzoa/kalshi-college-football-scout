@@ -10,6 +10,9 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { DEFAULT_STRATEGY_CONFIG, parseStrategyConfig, type StrategyConfig } from "./strategy-config.ts";
+import type { TradeJournal } from "./trade-journal.ts";
+import type { PaperLiquidityState } from "./paper-liquidity.ts";
 
 export type Mode = "practice" | "live";
 export interface Settings {
@@ -35,6 +38,17 @@ export interface Holding {
   forceClose: boolean;
   exitReason?: string;
   settlement?: { at: number; revenueMicros: number; quantityHundredths: number };
+  strategy?: StrategyConfig;
+  journal?: TradeJournal;
+  exitManagement?: {
+    halftimeAt?: number;
+    lastAttemptAt?: number;
+    trailingHigh?: number;
+    runnerHigh?: number;
+    trailingTriggered?: boolean;
+    runnerTriggered?: boolean;
+    phase?: "targets" | "halftime" | "manual" | "stop_loss" | "closed";
+  };
   game: unknown;
 }
 export interface Intent {
@@ -48,7 +62,15 @@ export interface Intent {
   price: number;
   reserved: number;
   createdAt: number;
-  status: "pending" | "uncertain" | "done";
+  status: "pending" | "uncertain" | "resting" | "done";
+  timeInForce?: "immediate_or_cancel" | "good_till_canceled";
+  stageId?: string;
+  purpose?: "entry" | "target" | "runner" | "halftime" | "manual" | "stop_loss";
+  cancelRequestedAt?: number;
+  cancelSentAt?: number;
+  remainingQuantity?: number;
+  strategy?: StrategyConfig;
+  entryBook?: { bids: {price:number;quantity:number}[]; asks: {price:number;quantity:number}[]; observedAt:number;valid:boolean };
   orderId?: string;
   reason: string;
   fillIds: string[];
@@ -59,7 +81,7 @@ export interface Intent {
   appliedFeeMicros?: number;
   fillRecords?: Record<
     string,
-    { quantityHundredths: number; costMicros: number; feeMicros: number }
+    { quantityHundredths: number; costMicros: number; feeMicros: number; createdAt?: number; appliedSequence?: number }
   >;
 }
 export interface Activity {
@@ -76,6 +98,8 @@ export interface PersistentState {
   mode: Mode;
   paused: boolean;
   settings: Settings;
+  strategy?: StrategyConfig;
+  paperLiquidity?: PaperLiquidityState;
   holdings: Holding[];
   intents: Intent[];
   entered: string[];
@@ -86,6 +110,7 @@ export const freshState = (): PersistentState => ({
   version: 1,
   mode: "practice",
   paused: true,
+  strategy: structuredClone(DEFAULT_STRATEGY_CONFIG),
   settings: {
     perGame: 50_000,
     totalExposure: 250_000,
@@ -167,6 +192,7 @@ export class Store {
       );
     // Never silently resume new purchases after a restart. Existing exits remain managed.
     s.paused = true;
+    s.strategy = parseStrategyConfig(s.strategy ?? DEFAULT_STRATEGY_CONFIG);
     return s;
   }
   save(state: PersistentState, activity: Activity[] = []) {

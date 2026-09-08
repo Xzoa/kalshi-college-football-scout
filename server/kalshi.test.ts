@@ -10,6 +10,7 @@ import {
   parseFootballClock,
   parseOrder,
   parseOrderbook,
+  parsePublicTrade,
   signingHeaders,
   type SubmitOrderInput,
 } from "./kalshi.js";
@@ -64,6 +65,8 @@ const market = {
   price_ranges: [{ start: "0.0000", end: "1.0000", step: "0.0100" }],
   yes_ask_dollars: "0.0900",
   yes_bid_dollars: "0.0700",
+  last_price_dollars: "0.0800",
+  updated_time: "2026-09-11T23:00:00Z",
   status: "active",
   result: "",
 };
@@ -370,7 +373,7 @@ test("live IOC order uses current v2 single YES book and fractional reduce-only 
   assert.equal(result.filledQuantity, 0.37);
   assert.equal(result.remainingQuantity, 0);
 });
-test("purchase limits, whole contract entry, verified fee age and market price ladder checked before network", async () => {
+test("purchase limits, quantity precision, verified fee age and market price ladder checked before network", async () => {
   let requests = 0;
   const client = new KalshiClient({
     minRequestIntervalMs: 0,
@@ -382,8 +385,8 @@ test("purchase limits, whole contract entry, verified fee age and market price l
     }),
   });
   for (const change of [
-    { price: 1000 },
-    { quantity: 0.5 },
+    { price: 1100 },
+    { quantity: 0.005 },
     { price: 999 },
     { ticker: "KXNFLGAME-NO" },
     { fee: undefined },
@@ -394,6 +397,129 @@ test("purchase limits, whole contract entry, verified fee age and market price l
   assert.equal(requests, 0);
   assert.equal(isValidPrice(900, ranges), true);
   assert.equal(isValidPrice(950, ranges), false);
+});
+
+test("GTC exits preserve fractional partial fills and leave the remainder resting with reduce-only", async () => {
+  const client = new KalshiClient({
+    minRequestIntervalMs: 0,
+    ...credentials,
+    liveEnabled: true,
+    fetch: mock((_url, init) => {
+      const body = JSON.parse(String(init.body));
+      assert.equal(body.time_in_force, "good_till_canceled");
+      assert.equal(body.post_only, false);
+      assert.equal(body.reduce_only, true);
+      assert.equal(body.cancel_order_on_pause, true);
+      assert.equal(body.count, "92.50");
+      assert.equal(body.expiration_time, undefined);
+      return response({ order_id: "resting-1", client_order_id: input.clientOrderId,
+        fill_count: "30.37", remaining_count: "62.13", ts_ms: now }, 201);
+    }),
+  });
+  const result = await client.submitOrder({ ...input, action: "sell", quantity: 92.5,
+    price: 200, timeInForce: "good_till_canceled", fee: undefined });
+  assert.equal(result.filledQuantity, 30.37);
+  assert.equal(result.remainingQuantity, 62.13);
+});
+
+test("1¢, 2¢, 5¢ and inclusive 10¢ orders accept fractional quantities without bid or volume gates", async () => {
+  const accepted: number[] = [];
+  const client = new KalshiClient({
+    minRequestIntervalMs: 0,
+    ...credentials,
+    liveEnabled: true,
+    fetch: mock((_url, init) => {
+      const body = JSON.parse(String(init.body));
+      accepted.push(Number(body.price));
+      assert.equal(body.count, "0.37");
+      return response({ order_id: `entry-${body.price}`, client_order_id: input.clientOrderId,
+        fill_count: "0.00", remaining_count: "0.00", ts_ms: now }, 201);
+    }),
+  });
+  for (const price of [100, 200, 500, 1000]) await client.submitOrder({ ...input, price, quantity: .37 });
+  assert.deepEqual(accepted, [0.01, 0.02, 0.05, 0.10]);
+});
+
+test("expiring post-only GTC exits validate their options before dispatch", async () => {
+  let requests = 0;
+  const client = new KalshiClient({
+    minRequestIntervalMs: 0,
+    ...credentials,
+    liveEnabled: true,
+    fetch: mock((_url, init) => {
+      requests++;
+      const body = JSON.parse(String(init.body));
+      assert.equal(body.time_in_force, "good_till_canceled");
+      assert.equal(body.expiration_time, now / 1000 + 60);
+      assert.equal(body.post_only, true);
+      return response({ order_id: "expiry-1", client_order_id: input.clientOrderId,
+        fill_count: "0.00", remaining_count: "4.00", ts_ms: now }, 201);
+    }),
+  });
+  await client.submitOrder({ ...input, action: "sell", timeInForce: "good_till_canceled",
+    postOnly: true, expirationTime: now / 1000 + 60 });
+  for (const change of [
+    { postOnly: true },
+    { expirationTime: now / 1000 + 60 },
+    { timeInForce: "good_till_canceled" as const, expirationTime: now / 1000 },
+    { timeInForce: "good_till_canceled" as const, expirationTime: NaN },
+  ]) await assert.rejects(client.submitOrder({ ...input, action: "sell", ...change }));
+  assert.equal(requests, 1);
+});
+
+test("partial resting order and cancellation acknowledgement remain separately reconcilable", async () => {
+  const raw = {
+    order_id: "resting-1", client_order_id: input.clientOrderId, ticker,
+    book_side: "ask", status: "resting", yes_price_dollars: "0.0200",
+    fill_count_fp: "30.37", remaining_count_fp: "62.13", initial_count_fp: "92.50",
+    taker_fill_cost_dollars: "0.100000", maker_fill_cost_dollars: "0.507400",
+    taker_fees_dollars: "0.007001", maker_fees_dollars: "0.001003",
+    created_time: "2026-09-11T23:00:00Z",
+  };
+  const order = parseOrder(raw);
+  assert.equal(order.filledQuantity, 30.37);
+  assert.equal(order.remainingQuantity, 62.13);
+  assert.equal(order.fillCostMicros, 607_400);
+  assert.equal(order.feeMicros, 8_004);
+  const client = new KalshiClient({
+    minRequestIntervalMs: 0, ...credentials, liveEnabled: true,
+    fetch: mock((url, init) => {
+      assert.equal(init.method, "DELETE");
+      assert.equal(url.searchParams.get("market_ticker"), ticker);
+      assert.equal(url.searchParams.get("subaccount"), "0");
+      return response({ order_id: "resting-1", reduced_by: "61.63", ts_ms: now });
+    }),
+  });
+  const canceled = await client.cancelOrder("resting-1", ticker);
+  assert.equal(canceled.reducedBy, 61.63,
+    "A fill may race with cancellation; reduced quantity is not the old remaining quantity.");
+  assert.equal(order.remainingQuantity, 62.13, "Cancel acknowledgement must not fabricate a reconciled order.");
+  assert.throws(() => parseOrder({ ...raw, status: "canceled" }), /quantities/);
+});
+
+test("public trades preserve true timestamps and never turn market update times into executions", async () => {
+  const raw = { trade_id: "public-1", ticker, count_fp: "0.37", yes_price_dollars: "0.1000",
+    created_time: "2026-09-11T23:00:00Z", is_block_trade: false };
+  assert.equal(parsePublicTrade(raw).createdAt, now);
+  assert.equal(parsePublicTrade(raw).quantityHundredths, 37);
+  assert.throws(() => parsePublicTrade({ ...raw, created_time: undefined, updated_time: raw.created_time }), /timestamp/);
+  let pages = 0;
+  const client = new KalshiClient({ minRequestIntervalMs: 0, now: () => now,
+    fetch: mock((url, init) => {
+      assert.equal(url.pathname, "/trade-api/v2/markets/trades");
+      assert.equal(url.searchParams.get("ticker"), ticker);
+      assert.equal(url.searchParams.get("min_ts"), String(now / 1000 - 60));
+      assert.equal(url.searchParams.get("is_block_trade"), "false");
+      assert.equal((init.headers as Record<string, string>)["KALSHI-ACCESS-KEY"], undefined);
+      pages++;
+      return response({ trades: [{ ...raw, trade_id: `public-${pages}`, is_block_trade: pages === 2 }],
+        cursor: pages === 1 ? "page-2" : "" });
+    }),
+  });
+  const trades = await client.getPublicTrades({ ticker, minTs: now / 1000 - 60, maxTs: now / 1000 });
+  assert.equal(pages, 2);
+  assert.equal(trades.length, 1);
+  assert.equal(trades[0]!.price, 1000);
 });
 test("mutation transport failure is ambiguous and never automatically retried", async () => {
   let requests = 0;
@@ -485,6 +611,8 @@ test("discovery verifies correct series, uses milestone kickoff rather than expi
   assert.equal(games[0]!.clock.reliable, true);
   assert.equal(games[0]!.fee.known, true);
   assert.equal(games[0]!.indicativeAsk, 900);
+  assert.equal(games[0]!.lastTradePrice, 800);
+  assert.equal(games[0]!.lastTradeAt, null, "A market update is not proof of when the last trade occurred.");
 });
 test("unsupported series and wrong NCAA milestone mapping fail closed", async () => {
   const invalidSeries = new KalshiClient({

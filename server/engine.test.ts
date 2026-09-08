@@ -23,6 +23,7 @@ import {
   type SubmitOrderResult,
 } from "./kalshi.ts";
 import type { PriceStream } from "./stream.ts";
+import { parseStrategyConfig } from "./strategy-config.ts";
 
 const NOW = Date.parse("2026-09-12T19:00:00Z");
 const makeGame = (id = "1", changes: Partial<KalshiGame> = {}): KalshiGame => ({
@@ -210,6 +211,9 @@ class MockKalshi implements Client {
     this.calls.push(`submit:${input.ticker}`);
     this.submissions.push(input);
     if (this.submit) return this.submit(input);
+    return this.acceptOrder(input);
+  }
+  acceptOrder(input: SubmitOrderInput): SubmitOrderResult {
     const i = makeIntent(
       this.games.find((g) => g.marketTicker === input.ticker),
       {
@@ -220,13 +224,14 @@ class MockKalshi implements Client {
         ticker: input.ticker,
       },
     );
-    const o = order(i, { id: `order-${this.submissions.length}` });
+    const resting = input.timeInForce === "good_till_canceled";
+    const o = order(i, { id: `order-${this.submissions.length}`, status: resting ? "resting" : "canceled", remainingQuantity: resting ? input.quantity : 0 });
     this.orders.push(o);
     return {
       orderId: o.id,
       clientOrderId: input.clientOrderId,
       filledQuantity: 0,
-      remainingQuantity: 0,
+      remainingQuantity: o.remainingQuantity,
       processedAt: this.time.now,
       averageFillPrice: null,
       averageFeePaid: null,
@@ -234,7 +239,10 @@ class MockKalshi implements Client {
   }
   async cancelOrder(id: string) {
     this.cancellations.push(id);
-    return { orderId: id, reducedBy: 0, processedAt: this.time.now };
+    const remote = this.orders.find(order => order.id === id);
+    const reducedBy = remote?.remainingQuantity ?? 0;
+    if (remote) { remote.status = "canceled"; remote.remainingQuantity = 0; remote.updatedAt = this.time.now; }
+    return { orderId: id, reducedBy, processedAt: this.time.now };
   }
 }
 function fixture(
@@ -340,7 +348,7 @@ test("streaming prices trigger a paused holding's exit before the next polling s
   stream.emit(g.marketTicker, { ...makeBook(), bids: [{ price: 1600, quantity: 2 }], asks: [{ price: 1900, quantity: 30 }] });
   await new Promise(resolve => setTimeout(resolve, 125));
   await engine.exclusive(() => {});
-  assert.equal(engine.state.holdings[0]!.quantity, 0);
+  assert.equal(engine.state.holdings[0]!.quantity, 1.5, "extra buyers below the next target do not sell the runner or later stages");
 });
 
 test("a stream that loses coherence cannot sell from its cached price; REST recovers", async (t) => {
@@ -357,7 +365,7 @@ test("a stream that loses coherence cannot sell from its cached price; REST reco
   assert.equal(engine.snapshot().health.feed.state, "reconnecting");
   mock.books.set(g.marketTicker, { ...makeBook(), bids: [{ price: 1600, quantity: 10 }], asks: [{ price: 1800, quantity: 10 }] });
   await engine.exclusive(() => engine.tick());
-  assert.equal(engine.state.holdings[0]!.quantity, 0);
+  assert.equal(engine.state.holdings[0]!.quantity, 0.75);
 });
 
 test("slow game discovery does not hold the engine lock while a streamed exit arrives", async (t) => {
@@ -374,11 +382,11 @@ test("slow game discovery does not hold the engine lock while a streamed exit ar
     stream.emit(g.marketTicker, { ...makeBook(), bids: [{ price: 1600, quantity: 10 }], asks: [{ price: 1800, quantity: 10 }] });
     await new Promise(resolve => setTimeout(resolve, 125));
     await engine.exclusive(() => {});
-    assert.equal(engine.state.holdings[0]!.quantity, 0);
+    assert.equal(engine.state.holdings[0]!.quantity, 0.75);
   } finally { release(); }
 });
 
-test("streamed live orders retain a short dispatch deadline and a connection recheck", async (t) => {
+test("resting live targets have a bounded dispatch deadline without depending on a current buyer", async (t) => {
   const stream = new MockStream(), g = makeGame(), state = freshState();
   state.mode = "live";
   state.holdings = [makeHolding(g, { mode: "live" })];
@@ -387,16 +395,17 @@ test("streamed live orders retain a short dispatch deadline and a connection rec
   stream.books.set(g.marketTicker, { ...makeBook(), bids: [{ price: 1600, quantity: 10 }], asks: [{ price: 1800, quantity: 10 }] });
   engine.requestPause();
   mock.submit = async input => {
-    assert.equal(input.validUntil, NOW + 2000);
+    assert.equal(input.validUntil, NOW + 30_000);
+    assert.equal(input.timeInForce, "good_till_canceled");
     assert.equal(input.validateBeforeSubmit?.(), true);
     stream.connected = false;
-    assert.equal(input.validateBeforeSubmit?.(), false);
-    throw new KalshiApiError("Price stream invalidated before dispatch", 400);
+    assert.equal(input.validateBeforeSubmit?.(), true, "a configured resting target does not need an executable bid");
+    throw new KalshiApiError("Verified order rejection", 400);
   };
   await engine.exclusive(() => engine.tick());
-  assert.equal(mock.submissions.length, 1);
+  assert.equal(mock.submissions.length, 3);
   assert.equal(engine.state.holdings[0]!.quantity, 1);
-  assert.equal(engine.state.intents[0]!.status, "done");
+  assert.ok(engine.state.intents.every(intent => intent.status === "done"));
 });
 
 test("cash balance is enforced and at most one live order uses an account snapshot", async (t) => {
@@ -434,20 +443,23 @@ test("holdings refresh and exit even when discovery fails", async (t) => {
   assert.match(engine.snapshot().health.error!, /discovery is unavailable/i);
 });
 
-test("clock failure can exit on a fresh book, while a missing book never invents fills", async (t) => {
+test("clock failure retains configured targets and a missing book never invents fills", async (t) => {
   const state = freshState();
   state.holdings = [makeHolding()];
   const a = fixture(t, { state });
   a.mock.gameError = true;
   await a.engine.tick();
-  assert.equal(a.engine.state.holdings[0]!.quantity, 0);
+  assert.equal(a.engine.state.holdings[0]!.quantity, 1);
+  assert.equal(a.engine.state.intents.filter(i => i.status === "resting").length, 3);
   const state2 = freshState();
   state2.holdings = [makeHolding(undefined, { forceClose: true })];
   const b = fixture(t, { state: state2 });
   b.mock.bookError = true;
   await b.engine.tick();
   assert.equal(b.engine.state.holdings[0]!.quantity, 1);
-  assert.equal(b.engine.state.intents.length, 0);
+  assert.equal(b.engine.state.intents.length, 1);
+  assert.equal(b.engine.state.intents[0]!.status, "resting");
+  assert.equal(b.engine.state.intents[0]!.appliedQuantityHundredths ?? 0, 0);
 });
 
 test("recovered practice intents retain committed fills and cannot replay purchases", async (t) => {
@@ -476,7 +488,8 @@ test("recovered practice intents retain committed fills and cannot replay purcha
   assert.equal(engine.state.intents[0]!.reserved, 0);
   await engine.tick();
   assert.equal(engine.state.holdings[0]!.quantity, 0.25);
-  assert.equal(engine.state.intents.length, 1);
+  assert.equal(engine.state.intents.filter(i => i.action === "buy").length, 1);
+  assert.equal(engine.state.intents.filter(i => i.action === "sell" && i.status === "resting").length, 3);
   assert.equal(mock.submissions.length, 0);
 });
 
@@ -508,6 +521,7 @@ test("a GET failure after acknowledged POST cannot release the buy reservation",
 test("POST filled acknowledgement prevents stale zero GET responses releasing reservations", async (t) => {
   const { engine, mock } = fixture(t, { live: true });
   mock.submit = async (input) => {
+    if (input.action === "sell") return mock.acceptOrder(input);
     const i = makeIntent(undefined, {
       id: input.clientOrderId,
       quantity: input.quantity,
@@ -550,7 +564,8 @@ test("POST filled acknowledgement prevents stale zero GET responses releasing re
   assert.equal(i.status, "done");
   assert.equal(i.reserved, 0);
   assert.equal(engine.state.holdings[0]!.quantity, 0.25);
-  assert.equal(mock.submissions.length, 1);
+  assert.equal(mock.submissions.filter(input => input.action === "buy").length, 1);
+  assert.equal(mock.submissions.filter(input => input.action === "sell").length, 3);
 });
 
 test("overlapping fill pages deduplicate; fee confirmation adjusts exact accounting once", async (t) => {
@@ -727,7 +742,7 @@ test("tiny residual uses original exact purchase ratio for its profit target", a
   assert.equal(engine.state.intents[0]!.action, "sell");
 });
 
-test("profit limit must be profitable even if all visible high bids disappear", async (t) => {
+test("configured target fills are accounted after fees and unfilled stages remain resting", async (t) => {
   const state = freshState();
   state.holdings = [
     makeHolding(undefined, {
@@ -748,9 +763,12 @@ test("profit limit must be profitable even if all visible high bids disappear", 
     ],
   });
   await engine.tick();
-  assert.equal(engine.state.holdings[0]!.quantity, 2);
-  assert.equal(engine.state.intents.length, 0);
-  assert.match(engine.state.holdings[0]!.exitReason!, /sale limit/);
+  assert.equal(engine.state.holdings[0]!.quantity, 1);
+  assert.equal(engine.state.intents.length, 3);
+  assert.equal(engine.state.intents.reduce((sum, intent) => sum + (intent.appliedQuantityHundredths ?? 0), 0), 100);
+  const proceeds = engine.state.intents.reduce((sum, intent) => sum + (intent.appliedCostMicros ?? 0) - (intent.appliedFeeMicros ?? 0), 0);
+  assert.equal(engine.state.realized.reduce((sum, row) => sum + row.micros, 0), proceeds - 80_000 - 75_000);
+  assert.equal(engine.state.holdings[0]!.entryFeesMicros, 75_000);
 });
 
 test("only confirmed settled markets produce practice settlements, including scalar payouts", async (t) => {
@@ -889,7 +907,8 @@ test("daily loss stop stays latched through a recovery, larger limit, and restar
     }),
   ];
   await restarted.tick();
-  assert.equal(restarted.state.intents.length, 1);
+  assert.equal(restarted.state.intents.filter(i => i.action === "buy").length, 1);
+  assert.equal(restarted.state.intents.filter(i => i.action === "sell" && i.status === "resting").length, 3);
 });
 
 test("decision history deduplicates monitored reasons and distant prices are explicitly indicative", async (t) => {
@@ -909,5 +928,203 @@ test("decision history deduplicates monitored reasons and distant prices are exp
     .games.find((g) => g.ticker === distant.marketTicker)!;
   assert.equal(view.ask, 900);
   assert.equal(view.indicative, true);
-  assert.match(view.reason, /one hour before/);
+  assert.match(view.reason, /60 minutes before/);
+});
+
+test("scalable practice entries include 1, 2, 5 and 10 cents with no bid and .01 contract depth", async (t) => {
+  for (const price of [100, 200, 500, 1000]) {
+    const g = makeGame(String(price), { indicativeAsk: price, indicativeBid: null, priceRanges: [{ start: 0, end: 10_000, step: 100 }] });
+    const f = fixture(t, { games: [g] });
+    f.mock.books.set(g.marketTicker, { bids: [], asks: [{ price, quantity: 0.01 }], observedAt: NOW, valid: true });
+    await f.engine.tick();
+    assert.equal(f.engine.state.holdings.length, 1, `${price / 100}¢ must not be filtered for absent liquidity`);
+    assert.equal(f.engine.state.holdings[0]!.quantity, 0.01);
+    assert.equal(f.engine.state.holdings[0]!.journal!.entryQuote!.bestBid, null);
+    assert.equal(f.engine.state.holdings[0]!.journal!.entryQuote!.bestAsk, price);
+    assert.equal(f.engine.state.intents.filter(i => i.action === "sell").length, 1);
+    assert.equal(f.mock.submissions.length, 0);
+  }
+});
+
+test("strategy position-dollar caps tighten but never raise the saved risk allowance", async (t) => {
+  for (const cap of [1, 10]) {
+    const state = freshState();
+    state.strategy = parseStrategyConfig({ max_position_cost: cap });
+    const g = makeGame("1", { indicativeAsk: 100, indicativeBid: null });
+    const f = fixture(t, { state, games: [g] });
+    f.mock.books.set(g.marketTicker, { bids: [], asks: [{ price: 100, quantity: 1000 }], observedAt: NOW, valid: true });
+    await f.engine.tick();
+    const holding = f.engine.state.holdings[0]!;
+    assert.equal(holding.costMicros + holding.entryFeesMicros, Math.min(cap, 5) * 1_000_000);
+    assert.equal(f.engine.state.settings.perGame, 50_000);
+  }
+});
+
+test("a configured simultaneous-position cap still applies while prior exits are resting", async (t) => {
+  const state = freshState(); state.strategy = parseStrategyConfig({ max_simultaneous_positions: 1 });
+  const f = fixture(t, { state, games: [makeGame("1"), makeGame("2")] });
+  await f.engine.tick();
+  await f.engine.tick();
+  assert.equal(f.engine.state.holdings.length, 1);
+  assert.equal(f.engine.state.intents.filter(i => i.action === "buy").length, 1);
+  assert.equal(f.engine.state.intents.filter(i => i.action === "sell" && i.status === "resting").length, 3);
+});
+
+test("live partial entry of 370 from 1000 immediately creates actual-fill resting targets and survives restart", async (t) => {
+  const g = makeGame("1", { indicativeAsk: 100, indicativeBid: null, priceRanges: [{ start: 0, end: 10_000, step: 100 }] });
+  const state = freshState();
+  const buy = makeIntent(g, { orderId: "entry-order", quantity: 1000, price: 100, reserved: 200_000, purpose: "entry", timeInForce: "immediate_or_cancel" });
+  state.intents = [buy]; state.entered = [`live:${g.id}`];
+  const f = fixture(t, { state, live: true, games: [g] });
+  const confirmed = fill(buy, { id: "entry-fill", orderId: "entry-order", price: 100, quantity: 370, quantityHundredths: 37_000, costMicros: 3_700_000, feeMicros: 37_000 });
+  f.mock.fills = [confirmed];
+  f.mock.orders = [order(buy, { id: "entry-order", filledQuantity: 370, fillCostMicros: confirmed.costMicros, feeMicros: confirmed.feeMicros })];
+  f.mock.positions = [{ ticker: g.marketTicker, quantity: 370, quantityHundredths: 37_000, updatedAt: NOW }];
+  f.mock.books.set(g.marketTicker, { bids: [], asks: [{ price: 100, quantity: 0.01 }], observedAt: NOW, valid: true });
+  await f.engine.tick();
+  const p = f.engine.state.holdings[0]!;
+  assert.equal(p.quantity, 370);
+  assert.equal(p.journal!.requestedQuantityHundredths, 100_000);
+  assert.deepEqual(f.mock.submissions.map(input => [input.action, input.quantity, input.price, input.timeInForce]), [
+    ["sell", 92.5, 200, "good_till_canceled"], ["sell", 129.5, 300, "good_till_canceled"], ["sell", 92.5, 400, "good_till_canceled"],
+  ]);
+  assert.equal(f.mock.cancellations.length, 0);
+  const ids = f.engine.state.intents.filter(i => i.action === "sell").map(i => i.orderId);
+  const first = f.engine.state.intents.find(i => i.stageId === "level-1")!;
+  const sold = fill(first, { id: "partial-target", orderId: first.orderId!, action: "sell", price: 200, quantity: 37,
+    quantityHundredths: 3700, costMicros: 740_000, feeMicros: 7400 });
+  f.mock.fills.push(sold);
+  const remote = f.mock.orders.find(o => o.id === first.orderId)!;
+  Object.assign(remote, { filledQuantity: 37, remainingQuantity: 55.5, fillCostMicros: 740_000, feeMicros: 7400 });
+  f.mock.positions[0] = { ticker: g.marketTicker, quantity: 333, quantityHundredths: 33_300, updatedAt: NOW };
+  await f.engine.tick();
+  assert.equal(p.quantity, 333);
+  assert.equal(first.remainingQuantity, 55.5);
+  assert.equal(first.appliedQuantityHundredths, 3700);
+  const restarted = new Engine(f.store, f.engineOptions);
+  await restarted.tick();
+  assert.equal(restarted.state.paused, true);
+  assert.equal(restarted.state.holdings[0]!.quantity, 333);
+  assert.deepEqual(restarted.state.intents.filter(i => i.action === "sell").map(i => i.orderId), ids);
+  assert.equal(f.mock.submissions.length, 3);
+  assert.equal(f.mock.cancellations.length, 0);
+});
+
+test("paper rapid 1-to-10-cent move shares executable depth across levels and through restart", async (t) => {
+  const g = makeGame("1", { indicativeAsk: 100, indicativeBid: null, priceRanges: [{ start: 0, end: 10_000, step: 100 }] });
+  const state = freshState(); state.entered = [`practice:${g.id}`];
+  state.holdings = [makeHolding(g, { quantity: 100, costMicros: 1_000_000, entryFeesMicros: 0,
+    initialCostMicros: 1_000_000, initialQuantityHundredths: 10_000, initialAveragePrice: 100 })];
+  const f = fixture(t, { state, games: [g] }); f.engine.requestPause();
+  f.mock.books.set(g.marketTicker, { bids: [], asks: [{ price: 100, quantity: 0.01 }], observedAt: NOW, valid: true });
+  await f.engine.tick();
+  assert.equal(f.engine.state.intents.filter(i => i.status === "resting").length, 3);
+  f.mock.games[0] = { ...g, kickoffAt: NOW - 60_000,
+    clock: { ...g.clock, status: "in_progress", period: 1, secondsRemaining: 840 } };
+  const surge = { bids: [{ price: 1000, quantity: 50 }], asks: [{ price: 1100, quantity: 1000 }], observedAt: NOW, valid: true };
+  f.mock.books.set(g.marketTicker, surge);
+  await f.engine.tick();
+  assert.equal(f.engine.state.holdings[0]!.quantity, 50);
+  assert.deepEqual(f.engine.state.intents.map(i => i.appliedQuantityHundredths ?? 0), [2500, 2500, 0]);
+  assert.equal(f.engine.state.holdings[0]!.journal!.firstHalf.highestBid, 1000);
+  assert.equal(f.engine.state.holdings[0]!.journal!.firstHalf.highestTradePrice, null, "a displayed bid is not a trade print");
+  await f.engine.tick();
+  assert.equal(f.engine.state.holdings[0]!.quantity, 50, "unchanged displayed depth cannot be consumed twice");
+  const restarted = new Engine(f.store, f.engineOptions);
+  await restarted.tick();
+  assert.equal(restarted.state.holdings[0]!.quantity, 50, "a restart must preserve consumed paper liquidity");
+  assert.equal(restarted.state.intents.length, 3);
+  f.mock.books.set(g.marketTicker, { ...surge, bids: [{ price: 1000, quantity: 70 }] });
+  await restarted.tick();
+  assert.equal(restarted.state.holdings[0]!.quantity, 30);
+  assert.deepEqual(restarted.state.intents.map(i => i.appliedQuantityHundredths ?? 0), [2500, 3500, 1000]);
+  assert.equal(f.mock.submissions.length, 0);
+});
+
+test("paper halftime cancels profit orders, tracks a partial liquidation, and keeps the unfilled remainder", async (t) => {
+  const g = makeGame("1", { indicativeAsk: 100, indicativeBid: null, priceRanges: [{ start: 0, end: 10_000, step: 100 }] });
+  const state = freshState(); state.entered = [`practice:${g.id}`];
+  state.holdings = [makeHolding(g, { quantity: 100, costMicros: 1_000_000, entryFeesMicros: 0,
+    initialCostMicros: 1_000_000, initialQuantityHundredths: 10_000, initialAveragePrice: 100 })];
+  const f = fixture(t, { state, games: [g] }); f.engine.requestPause();
+  f.mock.books.set(g.marketTicker, { bids: [], asks: [{ price: 100, quantity: 0.01 }], observedAt: NOW, valid: true });
+  await f.engine.tick();
+  f.mock.games[0] = { ...g, clock: { ...g.clock, status: "halftime", period: 2, secondsRemaining: 0 } };
+  f.mock.books.set(g.marketTicker, { bids: [{ price: 100, quantity: 3.7 }], asks: [{ price: 200, quantity: 0.01 }], observedAt: NOW, valid: true });
+  await f.engine.tick();
+  const p = f.engine.state.holdings[0]!, half = f.engine.state.intents.find(i => i.purpose === "halftime")!;
+  assert.equal(p.quantity, 96.3);
+  assert.ok(f.engine.state.intents.filter(i => i.purpose === "target").every(i => i.status === "done"));
+  assert.equal(half.quantity, 100);
+  assert.equal(half.appliedQuantityHundredths, 370);
+  assert.equal(half.remainingQuantity, 96.3);
+  assert.equal(half.status, "resting");
+  assert.equal(p.journal!.halftime.attempts.length, 1);
+  assert.equal(p.journal!.halftime.attempts[0]!.outcome, "partial");
+  f.mock.books.set(g.marketTicker, { bids: [], asks: [{ price: 200, quantity: 0.01 }], observedAt: NOW, valid: true });
+  await f.engine.tick();
+  assert.equal(p.quantity, 96.3);
+  assert.equal(f.engine.state.intents.filter(i => i.purpose === "halftime").length, 1);
+  assert.equal(f.mock.submissions.length, 0);
+  assert.equal(f.mock.cancellations.length, 0);
+});
+
+test("live cancellation confirmation applies a racing fill before halftime liquidation", async (t) => {
+  const g = makeGame("1", { indicativeAsk: 100, indicativeBid: null, priceRanges: [{ start: 0, end: 10_000, step: 100 }] });
+  const state = freshState(); state.entered = [`live:${g.id}`];
+  state.holdings = [makeHolding(g, { mode: "live", quantity: 10, costMicros: 100_000, entryFeesMicros: 0,
+    initialCostMicros: 100_000, initialQuantityHundredths: 1000, initialAveragePrice: 100 })];
+  const f = fixture(t, { state, live: true, games: [g] }); f.engine.requestPause();
+  f.mock.positions = [{ ticker: g.marketTicker, quantity: 10, quantityHundredths: 1000, updatedAt: NOW }];
+  f.mock.books.set(g.marketTicker, { bids: [], asks: [{ price: 100, quantity: 0.01 }], observedAt: NOW, valid: true });
+  await f.engine.tick();
+  const target = f.engine.state.intents.find(i => i.stageId === "level-1")!;
+  const normalCancel = f.mock.cancelOrder.bind(f.mock);
+  f.mock.cancelOrder = async id => {
+    if (id === target.orderId) {
+      const fillRecord = fill(target, { id: "raced-fill", orderId: id, action: "sell", quantity: 1, quantityHundredths: 100,
+        price: 200, costMicros: 20_000, feeMicros: 200 });
+      f.mock.fills.push(fillRecord);
+      const remote = f.mock.orders.find(order => order.id === id)!;
+      Object.assign(remote, { filledQuantity: 1, remainingQuantity: 1.5, fillCostMicros: 20_000, feeMicros: 200 });
+      f.mock.positions[0] = { ticker: g.marketTicker, quantity: 9, quantityHundredths: 900, updatedAt: NOW };
+    }
+    return normalCancel(id);
+  };
+  f.mock.games[0] = { ...g, clock: { ...g.clock, status: "halftime", period: 2, secondsRemaining: 0 } };
+  await f.engine.tick();
+  assert.equal(target.status, "done");
+  assert.equal(target.appliedQuantityHundredths, 100);
+  assert.equal(f.engine.state.holdings[0]!.quantity, 9);
+  assert.equal(f.mock.cancellations.length, 3);
+  assert.equal(f.mock.submissions.at(-1)!.quantity, 9);
+  assert.equal(f.mock.submissions.at(-1)!.timeInForce, "good_till_canceled");
+  assert.ok(f.engine.state.intents.filter(i => i.purpose === "target").every(i => i.status === "done"));
+  assert.equal(f.engine.state.intents.find(i => i.purpose === "halftime")!.status, "resting");
+});
+
+test("exchange positions and working orders recover an incorrectly closed local holding", async (t) => {
+  const g = makeGame("1", { indicativeAsk: 100, indicativeBid: null });
+  const state = freshState(), buy = makeIntent(g, { quantity: 10, price: 100, orderId: "buy-order", purpose: "entry" });
+  state.intents = [buy]; state.entered = [`live:${g.id}`];
+  const f = fixture(t, { state, live: true, games: [g] }); f.engine.requestPause();
+  const entryFill = fill(buy, { id: "entry-confirmed", orderId: "buy-order", quantity: 10, quantityHundredths: 1000,
+    price: 100, costMicros: 100_000, feeMicros: 1000 });
+  f.mock.fills = [entryFill];
+  f.mock.orders = [order(buy, { id: "buy-order", status: "executed", filledQuantity: 10, fillCostMicros: 100_000, feeMicros: 1000 })];
+  f.mock.positions = [{ ticker: g.marketTicker, quantity: 10, quantityHundredths: 1000, updatedAt: NOW }];
+  f.mock.books.set(g.marketTicker, { bids: [], asks: [{ price: 100, quantity: 0.01 }], observedAt: NOW, valid: true });
+  await f.engine.tick();
+  const ids = f.engine.state.intents.filter(i => i.action === "sell").map(i => i.orderId);
+  const p = f.engine.state.holdings[0]!;
+  p.quantity = 0; p.costMicros = 0; p.entryFeesMicros = 0;
+  for (const i of f.engine.state.intents.filter(i => i.action === "sell")) i.status = "done";
+  f.store.save(f.engine.state);
+  const restarted = new Engine(f.store, f.engineOptions);
+  await restarted.tick();
+  assert.equal(restarted.state.holdings[0]!.quantity, 10);
+  assert.equal(restarted.state.holdings[0]!.costMicros, 100_000);
+  assert.equal(restarted.state.holdings[0]!.entryFeesMicros, 1000);
+  assert.deepEqual(restarted.state.intents.filter(i => i.action === "sell" && i.status === "resting").map(i => i.orderId), ids);
+  assert.equal(f.mock.submissions.length, 3);
 });

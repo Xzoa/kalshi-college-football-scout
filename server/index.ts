@@ -5,6 +5,7 @@ import { existsSync } from "node:fs";
 import { z } from "zod";
 import { Engine } from "./engine.ts";
 import { Store, defaultDataDir } from "./store.ts";
+import { strategyConfigSchema } from "./strategy-config.ts";
 
 const port = Number(process.env.SCOUT_PORT || 3210);
 if (!Number.isInteger(port) || port < 1024 || port > 65535)
@@ -70,7 +71,7 @@ app.use((req, res, next) => {
 });
 app.use(express.json({ limit: "16kb" }));
 app.get("/api/health", (_req, res) =>
-  res.json({ ok: true, application: "first-half-scout", version: "1.1.0" }),
+  res.json({ ok: true, application: "first-half-scout", version: "1.2.0" }),
 );
 app.get("/api/state", (_req, res) => res.json(engine.snapshot(csrf)));
 const amount = z.number().int().min(100).max(10_000_000); // Explicit single-user guard against accidental giant inputs.
@@ -122,6 +123,10 @@ app.post(
       .strict(),
     (b) => engine.setSettings(b),
   ),
+);
+app.post(
+  "/api/strategy",
+  action(strategyConfigSchema, (b) => engine.setStrategy(b)),
 );
 app.post(
   "/api/mode",
