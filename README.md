@@ -146,6 +146,7 @@ The intended private source repository is **Xzoa/kalshi-college-football-scout**
 ### Streaming and net-results update
 
 - Local validation: all 122 backend tests, all 6 browser tests, TypeScript checks, and the production build passed on Windows.
+- Windows and Linux CI: all 122 backend tests, type checks, and builds passed on both platforms; all 6 browser tests passed on Ubuntu. [Verified version 1.1 GitHub Actions run](https://github.com/Xzoa/kalshi-college-football-scout/actions/runs/34252414569).
 - Added authenticated streaming with REST fallback, prioritized position decisions, and pre-dispatch revalidation. No replay feature was added.
 - Added exact net-performance breakdowns, attributed settlements, partial-fill reporting, and estimates based on available buyers. Practice and Live stay separate.
 - Streaming protocol and order handling are checked with simulated transports. No authenticated stream connection or real-money order was used to validate this update; an API key is still needed to verify the connection on your computer.
