@@ -76,14 +76,14 @@ const leave = (changes: Partial<Parameters<typeof decideExit>[0]> = {}) =>
     ...changes,
   });
 
-test("purchase is strictly below ten cents, including sub-cent boundary", () => {
+test("purchase includes ten cents, including sub-cent prices inside the configured range", () => {
   assert.equal(
     enter({ book: book({ asks: [{ price: 999, quantity: 50 }] }) }).action,
     "buy",
   );
   assert.equal(
-    enter({ book: book({ asks: [{ price: 1_000, quantity: 50 }] }) }).reason,
-    "price_above_limit",
+    enter({ book: book({ asks: [{ price: 1_000, quantity: 50 }] }) }).action,
+    "buy",
   );
   assert.equal(
     enter({ book: book({ asks: [{ price: 1_100, quantity: 50 }] }) }).reason,
@@ -238,12 +238,12 @@ test("entry consumes multiple levels without violating worst-case order reservat
   assert.equal(decision.order!.maxCost, 50_000);
 });
 
-test("entry ignores asks at ten cents and retains cheap depth if next price is unaffordable", () => {
+test("entry ignores asks above the inclusive cap and retains cheap depth if next price is unaffordable", () => {
   const first = enter({
     book: book({
       asks: [
         { price: 700, quantity: 2 },
-        { price: 1_000, quantity: 100 },
+        { price: 1_001, quantity: 100 },
       ],
     }),
   });
@@ -419,7 +419,7 @@ test("fractional residual positions can close without rounding away or overselli
   );
 });
 
-test("fractional depth can fill a whole entry request, but does not create fractional requests", () => {
+test("fractional depth is eligible, including less than one contract", () => {
   const decision = enter({
     book: book({
       asks: [
@@ -428,14 +428,14 @@ test("fractional depth can fill a whole entry request, but does not create fract
       ],
     }),
   });
-  assert.equal(decision.order!.quantity, 1);
+  assert.equal(decision.order!.quantity, 1.5);
   assert.deepEqual(
     decision.order!.fills.map((fill) => fill.quantity),
-    [0.25, 0.75],
+    [0.25, 1.25],
   );
   assert.equal(
     enter({ book: book({ asks: [{ price: 800, quantity: 0.99 }] }) }).action,
-    "skip",
+    "buy",
   );
 });
 
@@ -548,7 +548,7 @@ test("invalid quantities, risk, settings and books fail closed", () => {
     "invalid_data",
   );
   assert.equal(
-    enter({ settings: { entryPriceExclusive: 1_001 } }).reason,
+    enter({ settings: { minEntryPrice: 1_001, maxEntryPrice: 1_000 } }).reason,
     "invalid_data",
   );
   assert.equal(enter({ settings: { maxPerGame: NaN } }).reason, "invalid_data");

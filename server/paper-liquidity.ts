@@ -3,6 +3,7 @@ import { quantityHundredths } from "./strategy.ts";
 
 type Level = { reported: number; available: number };
 type Side = Map<number, Level>;
+export type PaperLiquidityState = [string, { bids: [number, Level][]; asks: [number, Level][] }][];
 
 /** Simulated orders do not remove exchange liquidity. Do not repeatedly fill
  * against the same displayed contracts when a timer or another level changes.
@@ -11,6 +12,13 @@ type Side = Map<number, Level>;
  */
 export class PaperLiquidity {
   private markets = new Map<string, { bids: Side; asks: Side }>();
+  constructor(state: PaperLiquidityState = []) {
+    for (const [ticker, sides] of state)
+      this.markets.set(ticker, { bids: new Map(sides.bids), asks: new Map(sides.asks) });
+  }
+  snapshot(): PaperLiquidityState {
+    return [...this.markets].map(([ticker, sides]) => [ticker, { bids: [...sides.bids], asks: [...sides.asks] }]);
+  }
   view(ticker: string, book: OrderBook): OrderBook {
     if (!book.valid) return book;
     let saved = this.markets.get(ticker);

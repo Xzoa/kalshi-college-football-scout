@@ -24,7 +24,7 @@ test("practice setup, navigation, limits, pause, and live lock work", async ({
   await expect(
     page.getByRole("button", { name: "Review & enable live" }),
   ).toBeDisabled();
-  await page.getByLabel("Maximum per game ($)").fill("4");
+  await page.getByLabel("Maximum per game ($)", { exact: true }).fill("4");
   await page.getByRole("button", { name: "Save limits" }).click();
   await expect(page.getByText("Trading limits saved.")).toBeVisible();
   await page.getByRole("button", { name: "Overview", exact: true }).click();
@@ -64,7 +64,7 @@ test("small screen remains usable without page overflow", async ({ page }) => {
     ),
   ).toBe(true);
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await expect(page.getByLabel("Maximum per game ($)")).toBeVisible();
+  await expect(page.getByLabel("Maximum per game ($)", { exact: true })).toBeVisible();
 });
 test("local API blocks cross-origin and unconfirmed live requests", async ({
   request,
@@ -183,4 +183,84 @@ test("price feed shows streaming, reconnection fallback, and practice credential
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await expect(page.getByText(/Connect an API key to use streaming prices in Practice too/)).toBeVisible();
   await expect(page.getByRole("button", { name: "Review & enable live" })).toBeDisabled();
+});
+
+test("strategy settings save inclusive entry prices and scalable targets without increasing risk limits", async ({ page }) => {
+  const before = await (await page.request.get("/api/state")).json() as Dashboard;
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await expect(page.getByLabel("Lowest entry price (¢)")).toHaveValue("1");
+  await expect(page.getByLabel("Highest entry price (¢)")).toHaveValue("10");
+  await expect(page.getByLabel("Enable an optional price stop-loss")).not.toBeChecked();
+  await expect(page.getByText(/Low volume, thin depth, wide spreads, and no bids remain eligible/)).toBeVisible();
+  await page.getByLabel("Stage 1 entry multiple (×)").fill("2");
+  await page.getByRole("button", { name: "Save strategy", exact: true }).click();
+  await expect(page.getByText("Strategy saved for future positions. Existing risk limits are unchanged.")).toBeVisible();
+  const after = await (await page.request.get("/api/state")).json() as Dashboard;
+  expect(after.strategy?.take_profit_levels[0]?.entry_multiple).toBe(2);
+  expect(after.strategy?.max_entry_price).toBe(.10);
+  expect(after.settings).toEqual(before.settings);
+  expect(after.mode).toBe("practice");
+  await page.getByText("Advanced configuration · every strategy parameter", { exact: true }).click();
+  await page.getByLabel("Strategy configuration JSON").fill("{ invalid JSON");
+  await page.getByRole("button", { name: "Save strategy", exact: true }).click();
+  await expect(page.getByText(/The advanced configuration is not valid JSON/)).toBeVisible();
+  expect((await (await page.request.get("/api/state")).json()).strategy).toEqual(after.strategy);
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await page.screenshot({ path: test.info().outputPath("strategy-mobile.png"), fullPage: true });
+});
+
+test("entry buckets distinguish executable bid reach, actual trades, missing results, and net returns", async ({ page }) => {
+  const state = await (await page.request.get("/api/state")).json() as Dashboard;
+  expect(state.bucketAnalytics?.buckets).toHaveLength(10);
+  const first = state.bucketAnalytics!.buckets[0]!;
+  Object.assign(first, {
+    trades: 4, firstHalfObservedTrades: 4, completedFirstHalfTrades: 3, reachSampleTrades: 3,
+    reachingPercent: { "1.5x": 100, "2x": 66.666, "3x": 33.333, "5x": 0, "+1c": 66.666, "+2c": 33.333, "+3c": 0 },
+    averageMaximumFirstHalfBid: 300, averageMaximumFirstHalfPrice: 500,
+    closedTrades: 2, closedTradesWithResults: 2, averageRealizedReturn: .25, medianRealizedReturn: .20,
+    totalPnlMicros: 500000, winRatePercent: 50, averageWinnerMicros: 1000000,
+    averageLoserMicros: -500000, feesMicros: 70000, maximumDrawdownMicros: 500000,
+  });
+  await page.route("**/api/state", route => route.fulfill({ json: state }));
+  await page.goto("/");
+  await page.getByRole("button", { name: "Analytics", exact: true }).click();
+  const reach = page.getByRole("table", { name: "First-half price reach by entry bucket" });
+  await expect(reach.getByRole("row")).toHaveCount(11);
+  const firstRow = reach.getByRole("row").nth(1);
+  await expect(firstRow).toContainText("66.7%");
+  await expect(firstRow).toContainText("3¢");
+  await expect(firstRow).toContainText("5¢");
+  await expect(page.getByText(/Last trades are reported separately, never used as proof of an exit/)).toBeVisible();
+  await page.getByRole("button", { name: "Returns & costs", exact: true }).click();
+  const returns = page.getByRole("table", { name: "Returns and costs by entry bucket" });
+  await expect(returns.getByRole("row").nth(1)).toContainText("25%");
+  await expect(returns.getByRole("row").nth(1)).toContainText("$0.50");
+  await expect(returns.getByRole("row").nth(2)).toContainText("—");
+  await page.screenshot({ path: test.info().outputPath("entry-buckets-desktop.png"), fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});
+
+test("position ladder shows actual partial entry allocation and partially sold stages", async ({ page }) => {
+  const state = await (await page.request.get("/api/state")).json() as Dashboard;
+  state.positions = [{ id: "ladder-position", team: "Owls", title: "Owls at Bears", quantity: 350,
+    entry: 100, target: 200, bid: null, cost: 35000, value: null,
+    status: "Targets resting; no current bid", openedAt: Date.now(),
+    ladder: [
+      { id: "stage-1", index: 0, label: "Stage 1", targetPrice: 200, quantity: 92.5, soldQuantity: 20, remainingQuantity: 72.5, orderIds: ["resting-1"], status: "Partly filled" },
+      { id: "stage-2", index: 1, label: "Stage 2", targetPrice: 300, quantity: 129.5, soldQuantity: 0, remainingQuantity: 129.5, orderIds: ["resting-2"], status: "Resting" },
+      { id: "stage-3", index: 2, label: "Stage 3", targetPrice: 400, quantity: 92.5, soldQuantity: 0, remainingQuantity: 92.5, orderIds: ["resting-3"], status: "Resting" },
+      { id: "runner", index: 3, label: "Runner", targetPrice: null, quantity: 55.5, soldQuantity: 0, remainingQuantity: 55.5, orderIds: [], status: "Retained for halftime" },
+    ] }];
+  await page.route("**/api/state", route => route.fulfill({ json: state }));
+  await page.goto("/");
+  await page.getByRole("button", { name: /^Positions/ }).click();
+  const table = page.getByRole("table", { name: "Owls exit ladder" });
+  await expect(table.getByRole("row").nth(1)).toContainText("92.5");
+  await expect(table.getByRole("row").nth(1)).toContainText("72.5");
+  await expect(table.getByRole("row").nth(4)).toContainText("55.5");
+  await expect(page.getByText("Allocated from actual filled contracts", { exact: true })).toBeVisible();
+  await page.screenshot({ path: test.info().outputPath("scalable-ladder-desktop.png"), fullPage: true });
 });

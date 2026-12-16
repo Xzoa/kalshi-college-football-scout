@@ -252,8 +252,8 @@ export function buildPerformance(input: {
     const related = byHolding.get(holding.id) ?? [];
     const buys = combine(related.filter((intent) => intent.action === "buy").map((intent) => totals.get(intent.id)!));
     const sales = combine(related.filter((intent) => intent.action === "sell").map((intent) => totals.get(intent.id)!));
-    const unresolved = related.some((intent) => intent.status !== "done");
-    const unresolvedExit = related.some((intent) => intent.action === "sell" && intent.status !== "done");
+    const unresolved = related.some((intent) => intent.status !== "done" && intent.status !== "resting");
+    const unresolvedExit = related.some((intent) => intent.action === "sell" && intent.status !== "done" && intent.status !== "resting");
     // This optional record was introduced with performance reporting. Old
     // settlements cannot be reconstructed from a final market price or log text.
     const settlement = (holding as Holding & {
@@ -312,7 +312,7 @@ export function buildPerformance(input: {
     openCostMicros: sum(positions.filter((holding) => holding.quantity > 0).flatMap((holding) => [holding.costMicros, holding.entryFeesMicros])),
     pendingPurchaseMicros: sum(pending.filter((intent) => intent.action === "buy").map((intent) => intent.reserved * 100)),
     partialExitPositions: open.filter((holding) => holding.partialExit).length,
-    unresolvedOrders: pending.length,
+    unresolvedOrders: pending.filter(i => i.status !== "resting").length,
     pendingExitOrders: pending.filter((intent) => intent.action === "sell").length,
     underfilledOrders: intents.filter((intent) => intent.status === "done" &&
       (totals.get(intent.id)?.quantityHundredths ?? 0) > 0 &&

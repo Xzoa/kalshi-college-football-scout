@@ -39,12 +39,14 @@ import {
   type PerformanceSummary,
   type PositionView,
   type HoldingPerformance,
+  type StrategyConfig,
 } from "./api";
 
 const pages: { name: Page; icon: typeof Gauge }[] = [
   { name: "Overview", icon: LayoutDashboard },
   { name: "Games", icon: Flag },
   { name: "Positions", icon: Wallet },
+  { name: "Analytics", icon: Gauge },
   { name: "History", icon: History },
   { name: "Settings", icon: SlidersHorizontal },
 ];
@@ -56,6 +58,12 @@ function time(ms: number) {
     minute: "2-digit",
   });
 }
+const dollarCents = (price: number) => Number((price * 100).toFixed(2));
+const stageStatus = (status: string) => ({
+  filled: "Filled", resting: "Resting", confirming: "Awaiting confirmation", planned: "Awaiting order",
+  halftime: "Retained for halftime", hold_through_game: "Held through the game",
+  fixed_target: "High target", trailing: "Trailing exit rules",
+}[status] ?? status.replaceAll("_", " "));
 export default function App() {
   const [page, setPage] = useState<Page>("Overview"),
     [data, setData] = useState<Dashboard | null>(null),
@@ -213,6 +221,8 @@ export default function App() {
                         ? "Find your next opportunity."
                         : page === "Positions"
                           ? "Every position, in view."
+                          : page === "Analytics"
+                            ? "Test the underdog idea."
                           : page === "History"
                             ? "Know what happened."
                             : "Make it your game plan."}
@@ -224,6 +234,8 @@ export default function App() {
                         ? "Available prices and a plain-language reason for every decision."
                         : page === "Positions"
                           ? "Follow your entries, targets, and outstanding exits."
+                          : page === "Analytics"
+                            ? "Compare 1¢–10¢ entries using observed bids and results after fees."
                           : page === "History"
                             ? "A record of decisions, fills, and results after fees."
                             : "Start with practice. Connect your account when you’re ready."}
@@ -325,16 +337,16 @@ export default function App() {
                       <h2>
                         Buy low. Catch a jump.
                         <br />
-                        Leave before halftime.
+                        Sell in stages.
                       </h2>
                       <div className="rule-steps">
                         <div>
                           <span className="step-no">01 / ENTER</span>
                           <strong>
-                            &lt; 10<span>¢</span>
+                            {dollarCents(d.strategy?.min_entry_price ?? .01)}–{dollarCents(d.strategy?.max_entry_price ?? .10)}<span>¢</span>
                           </strong>
                           <p>
-                            Buy 60–5 minutes
+                            Buy {d.strategy?.entry_window_start_minutes ?? 60}–{d.strategy?.entry_window_end_minutes ?? 5} minutes
                             <br />
                             before kickoff
                           </p>
@@ -343,21 +355,21 @@ export default function App() {
                         <div>
                           <span className="step-no">02 / TARGET</span>
                           <strong>
-                            2<span>×</span>
+                            {d.strategy?.take_profit_levels.filter(level => !level.runner).length ?? 3}<span> stages</span>
                           </strong>
                           <p>
-                            Sell when the entry
+                            Resting limit sells
                             <br />
-                            price doubles
+                            sized to actual fills
                           </p>
                         </div>
                         <ArrowRight size={21} />
                         <div>
                           <span className="step-no">03 / EXIT</span>
-                          <strong>2:00</strong>
+                          <strong>{d.strategy?.halftime_exit_enabled === false ? "Custom" : `${Math.floor((d.strategy?.halftime_exit_seconds_remaining ?? 120) / 60)}:${String((d.strategy?.halftime_exit_seconds_remaining ?? 120) % 60).padStart(2, "0")}`}</strong>
                           <p>
-                            Attempt to exit with
-                            <br />2 minutes left in Q2
+                            {d.strategy?.halftime_exit_enabled === false ? "Configured exits" : "Q2 time remaining"}
+                            <br />{d.strategy?.halftime_exit_mode === "leave_open" ? "Leave remainder open" : "Remaining exits stay managed"}
                           </p>
                         </div>
                       </div>
@@ -442,6 +454,7 @@ export default function App() {
                 </>
               )}
               {page === "Games" && <GamePage games={d.games} />}
+              {page === "Analytics" && <BucketAnalytics data={d} />}
               {page === "Positions" && (
                 <section className="panel">
                   <div className="section-top">
@@ -581,37 +594,33 @@ export default function App() {
             </span>
             <h2 id="example-title">From kickoff to cash-out.</h2>
             <p>
-              Imagine a team’s win contract is available for 7¢ before kickoff.
+              The default ladder scales with the actual entry price. Here is a 1¢ example with 100 contracts filled.
             </p>
             <div className="example-flow">
               <div>
                 <span>BEFORE KICKOFF</span>
-                <strong>Buy at 7¢</strong>
+                <strong>Buy at 1¢</strong>
                 <p>
-                  Only available contracts count. Fees fit inside your $5 game
-                  budget.
+                  The purchase costs $1 before fees. The configured game budget includes purchase fees; fewer available contracts mean a smaller position.
                 </p>
               </div>
               <div>
                 <span>FIRST HALF</span>
-                <strong>Target 14¢</strong>
+                <strong>25 / 35 / 25 contracts</strong>
                 <p>
-                  A bid at twice your entry can trigger a sale, provided the
-                  trade is profitable after fees.
+                  On a 1¢ price grid: 25 at 2¢, 35 at 3¢, and 25 at 4¢. Limit orders wait for buyers; a displayed trade price does not prove a fill.
                 </p>
               </div>
               <div>
                 <span>Q2 · 2:00 LEFT</span>
-                <strong>Time to exit</strong>
+                <strong>15-contract runner</strong>
                 <p>
-                  If the target never arrives, attempt to sell at available
-                  bids—even below the entry price.
+                  The default attempts to sell the runner and any unsold contracts before halftime. A missing bid or partial fill leaves a managed remainder.
                 </p>
               </div>
             </div>
             <div className="callout">
-              Doubling the price does not double your net money after fees.
-              There may be no buyer, and the entire purchase cost can be lost.
+              Targets, fractions, and timing are configurable. Fees reduce returns. Poor liquidity remains eligible, and the entire purchase cost can be lost.
             </div>
             <button className="btn primary" onClick={() => setExample(false)}>
               Got it <Check size={17} />
@@ -807,9 +816,20 @@ function PositionCard({ position: p, performance: h, practice }: {
       <dl className="position-numbers">
         <div><dt>Contracts still open</dt><dd>{p.quantity}</dd></div>
         <div><dt>Average entry</dt><dd>{cents(p.entry)}</dd></div>
-        <div><dt>Price target</dt><dd>{cents(p.target)}</dd></div>
+        <div><dt>{p.ladder?.length ? "Exit stages" : "Price target"}</dt><dd>{p.ladder?.length ?? cents(p.target)}</dd></div>
         <div><dt>Remaining cost + buy fees</dt><dd>{money(p.cost)}</dd></div>
       </dl>
+      {!!p.ladder?.length && <div className="position-ladder">
+        <div className="ladder-heading"><h4>Resting exit ladder</h4><span>Allocated from actual filled contracts</span></div>
+        <div className="table-scroll"><table aria-label={`${p.team} exit ladder`}>
+          <thead><tr><th>Stage</th><th>Target</th><th>Allocated</th><th>Sold</th><th>Remaining</th><th>Order status</th></tr></thead>
+          <tbody>{p.ladder.map(level => <tr key={level.id}>
+            <td>{level.label}</td><td>{level.targetPrice === null ? "Runner exit rules" : cents(level.targetPrice)}</td>
+            <td>{level.quantity}</td><td>{level.soldQuantity}</td><td>{level.remainingQuantity}</td>
+            <td><span>{stageStatus(level.status)}</span>{level.orderIds.length > 0 && <small title={level.orderIds.join(", ")}>{level.orderIds.length} order{level.orderIds.length === 1 ? "" : "s"} recorded</small>}</td>
+          </tr>)}</tbody>
+        </table></div>
+      </div>}
       <div className="position-estimate">
         <span className="eyebrow">CURRENT CASH-OUT ESTIMATE{practice ? " · SIMULATED" : ""}</span>
         <dl className="position-numbers">
@@ -828,6 +848,20 @@ function PositionCard({ position: p, performance: h, practice }: {
         <span>{practice ? "Simulated realized net" : "Realized net"}: <strong>{moneyMicros(h?.realizedNetMicros ?? null)}</strong></span>
         {h?.unresolvedExit && <span className="pending-note"><Clock3 size={14} />Exit awaiting confirmation; remaining contracts stay open.</span>}
       </div>
+      {p.journal && <details className="journal-details"><summary>First-half observations & entry details</summary>
+        <dl className="position-numbers">
+          <div><dt>Contracts requested</dt><dd>{p.journal.requestedQuantityHundredths / 100}</dd></div>
+          <div><dt>Actual ask at entry</dt><dd>{cents(p.journal.entryQuote?.bestAsk ?? null)}</dd></div>
+          <div><dt>Bid at entry</dt><dd>{cents(p.journal.entryQuote?.bestBid ?? null)}</dd></div>
+          <div><dt>Spread at entry</dt><dd>{cents(p.journal.entryQuote?.spread ?? null)}</dd></div>
+          <div><dt>Highest first-half bid</dt><dd>{cents(p.journal.firstHalf.highestBid)}</dd></div>
+          <div><dt>Highest first-half ask</dt><dd>{cents(p.journal.firstHalf.highestAsk)}</dd></div>
+          <div><dt>Highest observed trade</dt><dd>{cents(p.journal.firstHalf.highestTradePrice)}</dd></div>
+          <div><dt>Halftime exit attempts</dt><dd>{p.journal.halftime.attempts.length}</dd></div>
+        </dl>
+        <p>{p.journal.firstHalf.observations} first-half observations · {p.journal.firstHalf.noBidObservations} without a bid. A target being reached is separate from sufficient buyers for every contract.</p>
+        {p.journal.latestQuote && <p>Last observed depth: {p.journal.latestQuote.visibleBidQuantityHundredths / 100} contracts bid, {p.journal.latestQuote.visibleAskQuantityHundredths / 100} offered. Quoted gross exit value: {moneyMicros(p.journal.latestQuote.estimatedExit.grossProceedsMicros)} on {p.journal.latestQuote.estimatedExit.sellableQuantityHundredths / 100} contracts.</p>}
+      </details>}
     </article>
   );
 }
@@ -1002,6 +1036,113 @@ function GamePage({ games }: { games: GameView[] }) {
     </section>
   );
 }
+function NumberField({ label, value, change, min = 0, max, step = .01, hint }: {
+  label: string; value: number | null; change: (value: number | null) => void;
+  min?: number; max?: number; step?: number; hint?: string;
+}) {
+  return <label className="field">{label}<input type="number" min={min} max={max} step={step}
+    value={value ?? ""} onChange={event => change(event.target.value === "" ? null : Number(event.target.value))} />
+    {hint && <small>{hint}</small>}</label>;
+}
+
+function StrategyEditor({ config, perGame, busy, act }: {
+  config: StrategyConfig; perGame: number; busy: boolean;
+  act: (path: string, body: unknown, message: string) => Promise<void>;
+}) {
+  const [draft, setDraft] = useState<StrategyConfig>(() => structuredClone(config));
+  const [raw, setRaw] = useState<string | null>(null);
+  const [validation, setValidation] = useState("");
+  const change = <K extends keyof StrategyConfig>(key: K, value: StrategyConfig[K]) => {
+    setDraft(current => ({ ...current, [key]: value })); setRaw(null); setValidation("");
+  };
+  const levelChange = (index: number, value: StrategyConfig["take_profit_levels"][number]) =>
+    change("take_profit_levels", draft.take_profit_levels.map((level, i) => i === index ? value : level));
+  const allocated = draft.take_profit_levels.reduce((sum, level) => sum + level.fraction, 0) * 100;
+  return <section className="panel settings-card wide strategy-settings" aria-labelledby="strategy-settings-title">
+    <div className="section-top"><div><span className="eyebrow">YOUR STRATEGY</span><h2 id="strategy-settings-title">Small entries. A ladder of exits.</h2>
+      <p>Saved changes apply to future positions. Existing positions keep their saved exit rules.</p></div><span className="small-tag light">1¢ IS ELIGIBLE</span></div>
+    <form onSubmit={event => {
+      event.preventDefault(); setValidation("");
+      try {
+        const candidate: unknown = raw === null ? draft : JSON.parse(raw);
+        void act("strategy", candidate, "Strategy saved for future positions. Existing risk limits are unchanged.");
+      } catch { setValidation("The advanced configuration is not valid JSON. Check commas, quotes, and brackets."); }
+    }}>
+      <div className="strategy-form-grid">
+        <NumberField label="Lowest entry price (¢)" min={1} max={10} value={dollarCents(draft.min_entry_price)} change={value => change("min_entry_price", (value ?? 0) / 100)} />
+        <NumberField label="Highest entry price (¢)" min={1} max={10} value={dollarCents(draft.max_entry_price)} change={value => change("max_entry_price", (value ?? 0) / 100)} />
+        <NumberField label="Strategy maximum per game ($)" min={.01} value={draft.max_position_cost} change={value => change("max_position_cost", value)} hint={`Leave blank to inherit ${money(perGame)}. This setting can only lower your existing game budget; fees count toward it.`} />
+        <NumberField label="Maximum simultaneous positions" min={1} step={1} value={draft.max_simultaneous_positions} change={value => change("max_simultaneous_positions", value)} hint="Leave blank to use your existing dollar exposure limit." />
+        <NumberField label="Start buying minutes before kickoff" min={1} step={1} value={draft.entry_window_start_minutes} change={value => change("entry_window_start_minutes", value ?? 60)} />
+        <NumberField label="Stop buying minutes before kickoff" min={0} step={1} value={draft.entry_window_end_minutes} change={value => change("entry_window_end_minutes", value ?? 0)} hint="Use zero when allowing a short post-kickoff grace period in advanced settings." />
+      </div>
+      <div className="liquidity-note"><CheckCircle2 size={18} /><p>Low volume, thin depth, wide spreads, and no bids remain eligible. Depth is recorded and used to estimate possible sales. Entry still needs an available ask inside your price range.</p></div>
+      <div className="ladder-heading"><h3>Profit-taking stages</h3><span className={Math.abs(allocated - 100) < .00001 ? "positive" : "negative"}>{Number(allocated.toFixed(2))}% allocated · must total 100%</span></div>
+      <p className="form-help">Each percentage uses contracts actually filled. Targets round up to the market’s valid price increment and stay below $1. Minimum gains are measured in cents.</p>
+      <div className="ladder-editor">
+        {draft.take_profit_levels.map((level, index) => <div className="ladder-edit-row" key={index}>
+          <NumberField label={`Stage ${index + 1} share (%)`} min={.01} max={100} value={Number((level.fraction * 100).toFixed(4))} change={value => levelChange(index, { ...level, fraction: (value ?? 0) / 100 })} />
+          <label className="field">Stage {index + 1} target type<select value={level.runner ? "runner" : level.absolute_price !== undefined && level.entry_multiple === undefined ? "absolute" : "multiple"}
+            onChange={event => levelChange(index, event.target.value === "runner" ? { fraction: level.fraction, runner: true } : event.target.value === "absolute" ? { fraction: level.fraction, absolute_price: .03, min_absolute_gain: level.min_absolute_gain } : { fraction: level.fraction, entry_multiple: 2, min_absolute_gain: level.min_absolute_gain })}>
+            <option value="multiple">Multiple of entry</option><option value="absolute">Fixed price in cents</option><option value="runner">Runner portion</option></select></label>
+          {level.runner ? <div className="runner-label">Uses runner exit rules below.</div> : <>
+            {level.absolute_price !== undefined && level.entry_multiple === undefined ? <NumberField label={`Stage ${index + 1} target (¢)`} min={.01} max={99.99} value={dollarCents(level.absolute_price)} change={value => levelChange(index, { ...level, absolute_price: (value ?? 0) / 100 })} />
+              : <NumberField label={`Stage ${index + 1} entry multiple (×)`} min={1.01} value={level.entry_multiple ?? 2} change={value => levelChange(index, { ...level, entry_multiple: value ?? 0 })} />}
+            <NumberField label={`Stage ${index + 1} minimum gain (¢)`} value={level.min_absolute_gain === undefined ? null : dollarCents(level.min_absolute_gain)} change={value => levelChange(index, { ...level, min_absolute_gain: value === null ? undefined : value / 100 })} />
+          </>}
+          <button type="button" className="remove-stage" aria-label={`Remove stage ${index + 1}`} disabled={draft.take_profit_levels.length === 1} onClick={() => change("take_profit_levels", draft.take_profit_levels.filter((_level, i) => i !== index))}><X size={17} /></button>
+        </div>)}
+      </div>
+      <button className="text-button" type="button" disabled={draft.take_profit_levels.length >= 20} onClick={() => change("take_profit_levels", [...draft.take_profit_levels, { fraction: .1, entry_multiple: 5 }])}>Add a stage <ArrowRight size={15} /></button>
+      <div className="strategy-form-grid">
+        <label className="field">Runner exit mode<select value={draft.runner_exit_mode} onChange={event => change("runner_exit_mode", event.target.value as StrategyConfig["runner_exit_mode"])}>
+          <option value="halftime">Sell at the first-half cutoff</option><option value="fixed_target">Fixed high target</option><option value="trailing">Trailing price exit</option><option value="hold_through_game">Hold through the game</option></select><small>The runner is the portion reserved after the earlier stages.</small></label>
+        {draft.runner_exit_mode === "fixed_target" && <NumberField label="Runner target multiple (×)" min={1.01} value={draft.runner_entry_multiple} change={value => change("runner_entry_multiple", value ?? 8)} />}
+        <label className="field">Halftime exit behavior<select value={draft.halftime_exit_mode} onChange={event => change("halftime_exit_mode", event.target.value as StrategyConfig["halftime_exit_mode"])}>
+          <option value="marketable_limit">Limit through available buyers</option><option value="best_bid">Limit at the best bid</option><option value="aggressive_limit">Limit at the configured floor</option><option value="leave_open">Cancel targets and leave open</option></select><small>Profit orders are canceled and reconciled before the remaining exit is placed.</small></label>
+        <NumberField label="Exit when seconds remain in Q2" step={1} max={900} value={draft.halftime_exit_seconds_remaining} change={value => change("halftime_exit_seconds_remaining", value ?? 0)} />
+        <NumberField label="Halftime lowest sell price (¢)" min={.01} max={99.99} value={dollarCents(draft.halftime_limit_price)} change={value => change("halftime_limit_price", (value ?? 1) / 100)} />
+      </div>
+      <div className="strategy-toggles">
+        <label className="check-label"><input type="checkbox" checked={draft.halftime_exit_enabled} onChange={event => change("halftime_exit_enabled", event.target.checked)} />Enable the first-half time exit</label>
+        <label className="check-label"><input type="checkbox" checked={draft.repricing_enabled} onChange={event => change("repricing_enabled", event.target.checked)} />Allow periodic repricing</label>
+        <label className="check-label"><input type="checkbox" checked={draft.trailing_enabled} onChange={event => change("trailing_enabled", event.target.checked)} />Enable trailing target behavior</label>
+        <label className="check-label"><input type="checkbox" checked={draft.stop_loss_enabled} onChange={event => change("stop_loss_enabled", event.target.checked)} />Enable an optional price stop-loss</label>
+      </div>
+      <details className="advanced-strategy"><summary>Advanced configuration · every strategy parameter</summary>
+        <p>Prices and gains below are in dollars; fractions use 0–1. Repricing intervals, trailing rules, runner targets, and the kickoff grace period are all configurable. Advanced edits take precedence when you save.</p>
+        <label className="field">Strategy configuration JSON<textarea rows={22} spellCheck={false} value={raw ?? JSON.stringify(draft, null, 2)} onChange={event => setRaw(event.target.value)} /></label>
+        <button className="text-button" type="button" onClick={() => { setRaw(null); setValidation(""); }}>Discard advanced edits</button>
+      </details>
+      {validation && <p role="alert" className="negative">{validation}</p>}
+      <div className="strategy-save"><button className="btn primary" disabled={busy}>Save strategy</button><button type="button" className="btn secondary" onClick={() => { setDraft(structuredClone(config)); setRaw(null); setValidation(""); }}>Reset unsaved changes</button></div>
+    </form>
+  </section>;
+}
+
+function BucketAnalytics({ data }: { data: Dashboard }) {
+  const [view, setView] = useState<"reach" | "returns">("reach");
+  const report = data.bucketAnalytics;
+  const percent = (value: number | null, ratio = false) => value === null ? "—" : `${Number((value * (ratio ? 100 : 1)).toFixed(1))}%`;
+  return <section className="panel bucket-panel" aria-labelledby="bucket-title">
+    <div className="section-top"><div><h2 id="bucket-title">Results by entry price</h2><p>{data.mode === "practice" ? "Practice observations and simulated fills" : "Live observations and confirmed fills"} · 1¢ through 10¢</p></div>
+      <div className="bucket-tabs" role="group" aria-label="Analytics view"><button className={view === "reach" ? "selected" : ""} onClick={() => setView("reach")}>Price reach</button><button className={view === "returns" ? "selected" : ""} onClick={() => setView("returns")}>Returns & costs</button></div></div>
+    <div className="bucket-explainer"><strong>Did buyers actually offer more?</strong><p>Reach percentages use the highest observed executable bid after entry during the first half. A small bid at a target does not prove the entire position could sell. Last trades are reported separately, never used as proof of an exit.</p></div>
+    {!report ? <Empty icon={Gauge} title="Building your entry-price report" text="Observed bids and recorded fills will populate each price bucket." /> : <>
+      <div className="table-scroll"><table className="bucket-table" aria-label={view === "reach" ? "First-half price reach by entry bucket" : "Returns and costs by entry bucket"}>
+        <thead><tr><th>Entry</th><th>Trades</th>{view === "reach" ? <><th>Observed / ended</th><th>Reach sample</th>{["1.5×", "2×", "3×", "5×", "+1¢", "+2¢", "+3¢"].map(label => <th key={label}>{label}</th>)}<th>Avg max bid</th><th>Avg max trade</th></> : <><th>Closed / priced</th><th>Avg return</th><th>Median return</th><th>Total net P&L</th><th>Win rate</th><th>Avg winner</th><th>Avg loser</th><th>Fees</th><th>Max drawdown</th></>}</tr></thead>
+        <tbody>{report.buckets.map(bucket => <tr key={bucket.entryCents}><td><strong>{bucket.label}</strong></td><td>{bucket.trades}</td>
+          {view === "reach" ? <><td>{bucket.firstHalfObservedTrades} / {bucket.completedFirstHalfTrades}</td><td>{bucket.reachSampleTrades}</td>{(["1.5x", "2x", "3x", "5x", "+1c", "+2c", "+3c"] as const).map(level => <td key={level}>{percent(bucket.reachingPercent[level])}</td>)}<td>{cents(bucket.averageMaximumFirstHalfBid)}</td><td>{cents(bucket.averageMaximumFirstHalfPrice)}</td></>
+            : <><td>{bucket.closedTrades} / {bucket.closedTradesWithResults}</td><td>{percent(bucket.averageRealizedReturn, true)}</td><td>{percent(bucket.medianRealizedReturn, true)}</td><td>{moneyMicros(bucket.totalPnlMicros)}</td><td>{percent(bucket.winRatePercent)}</td><td>{moneyMicros(bucket.averageWinnerMicros)}</td><td>{moneyMicros(bucket.averageLoserMicros)}</td><td>{moneyMicros(bucket.feesMicros)}</td><td>{moneyMicros(bucket.maximumDrawdownMicros)}</td></>}
+        </tr>)}</tbody></table></div>
+      <div className="bucket-notes"><p><strong>Scroll the table sideways to see every metric.</strong> A dash means the metric is unavailable.</p><p><strong>Read the sample size first.</strong> Observed / ended counts positions with first-half observations and a confirmed halftime boundary. Intermittent quotes can miss a brief price move.</p>
+        <p>{report.basis.price} {report.basis.reach}</p><p>{report.basis.returns} {report.basis.drawdown}</p>
+        {report.unbucketedTrades > 0 && <p>{report.unbucketedTrades} trades could not be assigned to a 1¢–10¢ entry bucket.</p>}
+        <p>Practice matching uses visible bid depth and estimated fees. It cannot reproduce exchange queue priority or promise real fills.</p></div>
+    </>}
+  </section>;
+}
+
 function SettingsPanel({
   data: d,
   busy,
@@ -1021,6 +1162,7 @@ function SettingsPanel({
     [path, setPath] = useState("");
   return (
     <div className="settings-grid">
+      {d.strategy && <StrategyEditor config={d.strategy} perGame={d.settings.perGame} busy={busy} act={act} />}
       <section className="panel settings-card">
         <span className="eyebrow">01 / YOUR LIMITS</span>
         <h2>Keep the stakes comfortable.</h2>

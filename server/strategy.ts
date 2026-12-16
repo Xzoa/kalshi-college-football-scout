@@ -51,6 +51,8 @@ export interface RiskState {
   realizedToday: number;
   enteredGameIds: readonly string[];
   entriesPaused: boolean;
+  /** Open campaigns plus unresolved entry reservations, when a count limit is configured. */
+  activePositionCount?: number;
 }
 export interface FeeSchedule {
   rateBps: number;
@@ -63,7 +65,11 @@ export const DEFAULT_FEE_SCHEDULE: Readonly<FeeSchedule> = Object.freeze({
   roundingUnit: 1,
 });
 export interface StrategySettings {
-  entryPriceExclusive: number;
+  minEntryPrice: number;
+  maxEntryPrice: number;
+  nearKickoffGraceMinutes: number;
+  /** Optional cap; zero means the existing dollar budgets are the only exposure cap. */
+  maxSimultaneousPositions: number;
   maxPerGame: number;
   maxCommitted: number;
   dailyLossLimit: number;
@@ -75,7 +81,10 @@ export interface StrategySettings {
   futureToleranceMs: number;
 }
 export const DEFAULT_SETTINGS: Readonly<StrategySettings> = Object.freeze({
-  entryPriceExclusive: 1_000,
+  minEntryPrice: 100,
+  maxEntryPrice: 1_000,
+  nearKickoffGraceMinutes: 0,
+  maxSimultaneousPositions: 0,
   maxPerGame: 5 * DOLLAR,
   maxCommitted: 25 * DOLLAR,
   dailyLossLimit: 10 * DOLLAR,
@@ -121,6 +130,8 @@ export type DecisionReason =
   | "outside_entry_window"
   | "no_sellers"
   | "price_above_limit"
+  | "price_below_limit"
+  | "position_count_limit"
   | "waiting_for_target"
   | "target_not_profitable"
   | "profit_target"
@@ -190,8 +201,10 @@ function validFees(fees: FeeSchedule): boolean {
 function validSettings(s: StrategySettings): boolean {
   return (
     Object.values(s).every(nonnegative) &&
-    s.entryPriceExclusive > 1 &&
-    s.entryPriceExclusive <= 1_000 &&
+    s.minEntryPrice > 0 &&
+    s.maxEntryPrice >= s.minEntryPrice &&
+    s.maxEntryPrice < DOLLAR &&
+    s.nearKickoffGraceMinutes <= 15 &&
     s.maxPerGame > 0 &&
     s.maxCommitted > 0 &&
     s.dailyLossLimit > 0 &&
@@ -466,6 +479,12 @@ export function decideEntry(input: {
       "daily_loss_limit",
       "The daily loss limit has been reached. New purchases are paused until the next day.",
     );
+  if (settings.maxSimultaneousPositions > 0) {
+    if (risk.activePositionCount === undefined || !nonnegative(risk.activePositionCount))
+      return skip("invalid_data", "The current number of positions must be reconciled before another entry.");
+    if (risk.activePositionCount >= settings.maxSimultaneousPositions)
+      return skip("position_count_limit", "The configured number of simultaneous positions has been reached.");
+  }
   const budget = Math.min(
     settings.maxPerGame,
     settings.maxCommitted - risk.openCost - risk.pendingCost,
@@ -482,15 +501,19 @@ export function decideEntry(input: {
       "clock_unavailable",
       "Skipped: a reliable game clock is not available.",
     );
-  if (game.clock.status !== "pregame")
+  const untilKickoff = game.kickoffAt - now;
+  const nearKickoff = settings.nearKickoffGraceMinutes > 0 &&
+    game.clock.status === "in_progress" && game.clock.period === 1 &&
+    untilKickoff <= 0 && untilKickoff >= -settings.nearKickoffGraceMinutes * 60_000 &&
+    game.clock.secondsRemaining! >= 900 - settings.nearKickoffGraceMinutes * 60;
+  if (game.clock.status !== "pregame" && !nearKickoff)
     return skip(
       "not_pregame",
-      "Skipped: the game is not confirmed to be waiting for kickoff.",
+      "The game is outside the configured pregame or early first-quarter entry period.",
     );
-  const untilKickoff = game.kickoffAt - now;
   if (
-    untilKickoff > settings.entryWindowStartMinutes * 60_000 ||
-    untilKickoff < settings.entryWindowEndMinutes * 60_000
+    !nearKickoff && (untilKickoff > settings.entryWindowStartMinutes * 60_000 ||
+    untilKickoff < settings.entryWindowEndMinutes * 60_000)
   ) {
     return skip(
       "outside_entry_window",
@@ -505,31 +528,36 @@ export function decideEntry(input: {
       "no_sellers",
       "Skipped: there are no contracts available to buy.",
     );
-  if (asks[0]!.price >= settings.entryPriceExclusive)
+  if (asks[0]!.price < settings.minEntryPrice)
+    return skip("price_below_limit", `The available purchase price is below the configured ${settings.minEntryPrice / 100}¢ minimum.`);
+  if (asks[0]!.price > settings.maxEntryPrice)
     return skip(
       "price_above_limit",
-      "Skipped: the available purchase price is at or above 10¢.",
+      `The available purchase price is above the configured ${settings.maxEntryPrice / 100}¢ maximum.`,
     );
-  let quantity = 0;
+  let requestedUnits = 0;
   let depthUnits = 0;
   let limitPrice = asks[0]!.price;
   for (const ask of asks) {
-    if (ask.price >= settings.entryPriceExclusive) break;
-    const unitMaxCost = maximumPurchaseCost(ask.price, 1, fees);
-    const affordable = Math.floor(budget / unitMaxCost);
-    if (affordable <= quantity) break;
+    if (ask.price > settings.maxEntryPrice) break;
+    // No depth threshold: even .01 of a contract can be requested. Depth limits
+    // simulated execution, while dollars (including conservative fees) cap risk.
+    const unitMaxCost = maximumPurchaseCost(ask.price, 0.01, fees);
+    const affordableUnits = Math.floor(budget / unitMaxCost);
+    if (affordableUnits <= requestedUnits) break;
     depthUnits = sumSafe([depthUnits, quantityHundredths(ask.quantity)]);
-    const nextQuantity = Math.min(Math.floor(depthUnits / 100), affordable);
-    if (nextQuantity > quantity) {
-      quantity = nextQuantity;
+    const nextQuantity = Math.min(depthUnits, affordableUnits);
+    if (nextQuantity > requestedUnits) {
+      requestedUnits = nextQuantity;
       limitPrice = ask.price;
     }
-    if (quantity === affordable) break;
+    if (requestedUnits === affordableUnits) break;
   }
+  const quantity = requestedUnits / 100;
   if (!quantity)
     return skip(
       "budget_exhausted",
-      "The remaining spending allowance cannot cover one contract and its fee.",
+      "The remaining spending allowance cannot cover the smallest contract quantity and its fee.",
     );
   const simulation = simulateOrder({
     side: "buy",
@@ -542,7 +570,7 @@ export function decideEntry(input: {
   return {
     action: "buy",
     reason: "eligible",
-    message: `Ready to buy ${quantity} contracts below 10¢ within the spending limits.`,
+    message: `Ready to buy ${quantity} contracts in the ${settings.minEntryPrice / 100}¢–${settings.maxEntryPrice / 100}¢ range within the spending limits.`,
     order: { ...simulation, limitPrice, maxCost },
   };
 }

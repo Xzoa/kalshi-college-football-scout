@@ -67,6 +67,10 @@ export interface KalshiGame {
   fee: FeeMetadata;
   indicativeAsk: number | null;
   indicativeBid: number | null;
+  /** Last executed YES price, never an executable bid. Market snapshots do not expose its trade time. */
+  lastTradePrice?: number | null;
+  /** Null unless populated from a timestamped public trade; updated_time is not a trade timestamp. */
+  lastTradeAt?: number | null;
   result: string;
   rules: string;
   url: string;
@@ -84,6 +88,14 @@ export interface KalshiFill {
   feeMicros: number;
   costMicros: number;
   createdAt: number;
+}
+export interface KalshiPublicTrade {
+  id: string;
+  ticker: string;
+  price: number;
+  quantityHundredths: number;
+  createdAt: number;
+  isBlockTrade: boolean;
 }
 export interface KalshiOrder {
   id: string;
@@ -127,6 +139,11 @@ export interface SubmitOrderInput {
   clientOrderId: string;
   priceRanges: PriceRange[];
   fee?: FeeMetadata;
+  /** Entries retain the previous IOC default; managed exit ladders explicitly request GTC. */
+  timeInForce?: "immediate_or_cancel" | "good_till_canceled";
+  postOnly?: boolean;
+  /** Exchange expiry in Unix seconds, distinct from the local submission deadline below. GTC only. */
+  expirationTime?: number;
   /** Absolute deadline for the quote/clock/entry decision; checked again after waiting for dispatch. */
   validUntil?: number;
   /** Last-moment stream continuity check, after authentication and request queueing. */
@@ -475,6 +492,21 @@ export function parseFill(value: unknown): KalshiFill {
     costMicros,
     feeMicros: parseFixed(f.fee_cost, 6),
     createdAt,
+  };
+}
+export function parsePublicTrade(value: unknown): KalshiPublicTrade {
+  const trade = object(value);
+  const createdAt = date(trade.created_time);
+  const quantity = parseFixed(trade.count_fp, 2);
+  if (!createdAt || quantity <= 0)
+    throw new Error("Invalid public trade timestamp or quantity.");
+  return {
+    id: string(trade.trade_id, "public trade ID"),
+    ticker: string(trade.ticker, "public trade ticker"),
+    price: parsePrice(trade.yes_price_dollars),
+    quantityHundredths: quantity,
+    createdAt,
+    isBlockTrade: trade.is_block_trade === true,
   };
 }
 export function parseOrder(value: unknown): KalshiOrder {
@@ -905,6 +937,8 @@ export class KalshiClient {
           fee,
           indicativeAsk: optionalPrice(m.yes_ask_dollars),
           indicativeBid: optionalPrice(m.yes_bid_dollars),
+          lastTradePrice: optionalPrice(m.last_price_dollars),
+          lastTradeAt: null,
           result: typeof m.result === "string" ? m.result : "",
           rules: String(m.rules_primary),
           settlementPrice:
@@ -1088,6 +1122,34 @@ export class KalshiClient {
       )
     ).map(parseFill);
   }
+  /** Actual executions for observations only: trades do not establish available sell depth.
+   * Callers should bound minTs/maxTs and refresh only monitored markets.
+   * https://docs.kalshi.com/api-reference/market/get-trades
+   */
+  async getPublicTrades(params: {
+    ticker: string;
+    minTs?: number;
+    maxTs?: number;
+  }): Promise<KalshiPublicTrade[]> {
+    for (const timestamp of [params.minTs, params.maxTs])
+      if (timestamp !== undefined && (!Number.isSafeInteger(timestamp) || timestamp < 0))
+        throw new Error("Invalid public trade observation window.");
+    if (params.minTs !== undefined && params.maxTs !== undefined && params.minTs > params.maxTs)
+      throw new Error("Public trade observation window is reversed.");
+    const trades = (
+      await this.paginated("/markets/trades", "trades", {
+        ticker: params.ticker,
+        min_ts: params.minTs,
+        max_ts: params.maxTs,
+        is_block_trade: "false",
+      })
+    ).map(parsePublicTrade);
+    if (trades.some((trade) => trade.ticker !== params.ticker))
+      throw new Error("Public trade response does not match the market.");
+    // Block executions may be negotiated away from the displayed book. Do not use
+    // them as evidence that a resting retail order could have executed.
+    return trades.filter((trade) => !trade.isBlockTrade).sort((a, b) => a.createdAt - b.createdAt);
+  }
   async getSettlements(
     params: { ticker?: string; minTs?: number } = {},
   ): Promise<KalshiSettlement[]> {
@@ -1154,13 +1216,24 @@ export class KalshiClient {
       throw new KalshiApiError("Invalid order submission deadline.", 400);
     if (input.action !== "buy" && input.action !== "sell")
       throw new Error("Order action must be buy or sell.");
+    const timeInForce = input.timeInForce ?? "immediate_or_cancel";
+    if (timeInForce !== "immediate_or_cancel" && timeInForce !== "good_till_canceled")
+      throw new Error("Unsupported order time in force.");
+    if (input.postOnly !== undefined && typeof input.postOnly !== "boolean")
+      throw new Error("Post-only must be a boolean.");
+    if (input.postOnly && timeInForce !== "good_till_canceled")
+      throw new Error("Post-only orders must use good-till-canceled.");
+    if (input.expirationTime !== undefined && (
+      timeInForce !== "good_till_canceled" ||
+      !Number.isSafeInteger(input.expirationTime) ||
+      input.expirationTime * 1000 <= this.now()
+    ))
+      throw new Error("Order expiration must be a future Unix timestamp on a good-till-canceled order.");
     if (!input.ticker.startsWith(`${COLLEGE_FOOTBALL_SERIES}-`))
       throw new Error("Only college football winner markets are supported.");
     const hundredths = quantityHundredths(input.quantity);
-    if (input.action === "buy" && hundredths % 100 !== 0)
-      throw new Error("New purchases must use whole contracts.");
-    if (input.action === "buy" && input.price >= 1_000)
-      throw new Error("New purchases must be strictly below 10¢.");
+    if (input.action === "buy" && input.price > 1_000)
+      throw new Error("New purchases must be at or below 10¢.");
     if (
       input.action === "buy" &&
       (!input.fee?.known ||
@@ -1184,15 +1257,18 @@ export class KalshiClient {
         side: input.action === "buy" ? "bid" : "ask",
         count: `${Math.floor(hundredths / 100)}.${String(hundredths % 100).padStart(2, "0")}`,
         price: formatPrice(input.price),
-        time_in_force: "immediate_or_cancel",
+        time_in_force: timeInForce,
+        ...(input.expirationTime === undefined ? {} : { expiration_time: input.expirationTime }),
         self_trade_prevention_type: "taker_at_cross",
-        post_only: false,
+        post_only: input.postOnly ?? false,
         cancel_order_on_pause: true,
         reduce_only: input.action === "sell",
         subaccount: 0,
       },
       true,
       () => {
+        if (input.expirationTime !== undefined && this.now() >= input.expirationTime * 1000)
+          throw new KalshiApiError("Order expired before submission.", 400, false);
         if (input.validateBeforeSubmit && !input.validateBeforeSubmit())
           throw new KalshiApiError(
             "Price stream changed or disconnected before submission.",

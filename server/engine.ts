@@ -16,6 +16,7 @@ import {
   decideExit,
   tradingDay,
   quantityHundredths,
+  simulateOrder,
   type StrategyDecision,
   type FeeSchedule,
 } from "./strategy.ts";
@@ -30,7 +31,13 @@ import {
 import type { Dashboard, GameView } from "../src/api.ts";
 import { KalshiPriceStream } from "./stream.ts";
 import { buildPerformance } from "./analytics.ts";
+import { buildBucketAnalytics } from "./bucket-analytics.ts";
 import { PaperLiquidity } from "./paper-liquidity.ts";
+import { DEFAULT_STRATEGY_CONFIG, parseStrategyConfig, strategySettings, type StrategyConfig } from "./strategy-config.ts";
+import { buildExitLadder } from "./exit-ladder.ts";
+import { OrderManager, type ManagedSell } from "./order-manager.ts";
+import { createTradeJournal, observeTradeJournal, recordJournalRealized, recordHalftimeAttempt } from "./trade-journal.ts";
+import { restoreHoldingFromFills } from "./recovery.ts";
 
 type Credentials = { keyId: string; privateKeyPath: string };
 type PriceFeed = Pick<KalshiPriceStream, "setMarkets" | "getBook" | "getStatus" | "stop">;
@@ -48,7 +55,7 @@ type Client = Pick<
   | "getSettlements"
   | "submitOrder"
   | "cancelOrder"
->;
+> & Partial<Pick<KalshiClient, "getPublicTrades">>;
 export interface EngineOptions {
   now?: () => number;
   clientFactory?: (
@@ -90,11 +97,14 @@ export class Engine {
   private streamChanges = new Set<string>();
   private discoveryTask?: Promise<void>;
   private paperLiquidity = new PaperLiquidity();
+  private orderManager: OrderManager;
+  private lastTradeCheck = new Map<string, number>();
   constructor(
     readonly store: Store,
     private options: EngineOptions = {},
   ) {
     this.state = store.load();
+    this.paperLiquidity = new PaperLiquidity(this.state.paperLiquidity);
     this.now = options.now ?? Date.now;
     this.factory =
       options.clientFactory ??
@@ -126,10 +136,21 @@ export class Engine {
     // A paper order has no remote side effects to reconcile. Keep any fills already
     // committed before a crash; discard its unfilled estimate without replaying it.
     for (const intent of this.state.intents)
-      if (intent.mode === "practice" && intent.status !== "done") {
+      if (intent.mode === "practice" && intent.status !== "done" && !(intent.timeInForce === "good_till_canceled" && intent.status === "resting")) {
         intent.status = "done";
         intent.reserved = 0;
       }
+    this.orderManager = new OrderManager({
+      state: this.state, now: () => this.now(), save: () => this.save(),
+      reconcile: async (p, beforeMutation) => {
+        if (p.mode === "practice") return true;
+        if (beforeMutation || !this.freshAccount()) await this.reconcile();
+        return this.freshAccount() && !this.mismatchTickers.has(p.ticker);
+      },
+      cancel: i => this.cancelIntent(i),
+      place: (p, g, order) => this.placeManagedSell(p, g, order),
+      matchPaper: (p, g) => this.matchPaperOrders(p, g),
+    });
     this.store.save(this.state);
     this.configureStream();
   }
@@ -163,9 +184,10 @@ export class Engine {
     this.syncStreamMarkets();
   }
   private syncStreamMarkets() {
-    const held = this.modeHoldings().map(p => p.ticker);
+    const held = this.observedHoldings().map(p => p.ticker);
+    const cfg = this.config();
     const upcoming = [...this.games.values()]
-      .filter(g => g.marketOpen && g.kickoffAt - this.now() <= 65 * 60_000 && g.kickoffAt - this.now() >= 5 * 60_000)
+      .filter(g => g.marketOpen && g.kickoffAt - this.now() <= (cfg.entry_window_start_minutes + 5) * 60_000 && g.kickoffAt - this.now() >= -cfg.near_kickoff_grace_minutes * 60_000)
       .sort((a, b) => a.kickoffAt - b.kickoffAt)
       .map(g => g.marketTicker);
     this.stream?.setMarkets([...new Set([...held, ...upcoming])].slice(0, 250));
@@ -189,6 +211,7 @@ export class Engine {
     }
     if (this.credentials && !this.freshAccount()) await this.reconcile();
     const holdings = this.modeHoldings().filter(p => tickers.includes(p.ticker));
+    for (const p of this.observedHoldings().filter(p => tickers.includes(p.ticker))) this.observePosition(p);
     for (const p of holdings) {
       // A disconnected or incomplete stream cannot reuse its prior snapshot.
       if (!this.stream?.getBook(p.ticker)) continue;
@@ -202,7 +225,7 @@ export class Engine {
     this.syncStreamMarkets();
   }
   private applyDiscovery(discovery: Awaited<ReturnType<Client["discoverCollegeFootball"]>>) {
-    const held = new Set(this.modeHoldings().map(p => p.ticker));
+    const held = new Set(this.observedHoldings().map(p => p.ticker));
     for (const ticker of this.games.keys())
       if (!held.has(ticker)) this.games.delete(ticker);
     for (const g of discovery.games) this.games.set(g.marketTicker, g);
@@ -269,10 +292,19 @@ export class Engine {
   }
   private settings() {
     return {
-      maxPerGame: this.state.settings.perGame,
+      ...strategySettings(this.config()),
+      maxPerGame: Math.min(this.state.settings.perGame, this.config().max_position_cost === null ? Infinity : Math.floor(this.config().max_position_cost! * 10_000)),
       maxCommitted: this.state.settings.totalExposure,
       dailyLossLimit: this.state.settings.dailyLoss,
     };
+  }
+  private config() { return this.state.strategy ?? DEFAULT_STRATEGY_CONFIG; }
+  private save() {
+    this.state.paperLiquidity = this.paperLiquidity.snapshot();
+    this.store.save(this.state);
+  }
+  private observedHoldings() {
+    return this.state.holdings.filter(p => p.mode === this.state.mode && (p.quantity > 0 || (p.journal && !p.journal.firstHalf.complete)));
   }
   private fees(game: KalshiGame): FeeSchedule {
     return {
@@ -288,6 +320,9 @@ export class Engine {
     return this.state.intents.filter(
       (i) => i.mode === mode && i.status !== "done",
     );
+  }
+  private unresolved(mode = this.state.mode) {
+    return this.pending(mode).filter(i => i.status !== "resting");
   }
   private today(mode = this.state.mode) {
     const today = tradingDay(this.now(), this.state.settings.timezone);
@@ -339,7 +374,8 @@ export class Engine {
       enteredGameIds: this.state.entered
         .filter((id) => id.startsWith(`${this.state.mode}:`))
         .map((id) => id.slice(this.state.mode.length + 1)),
-      entriesPaused: paused || this.pending().length > 0,
+      activePositionCount: this.modeHoldings().length,
+      entriesPaused: paused || this.unresolved().length > 0 || (this.config().max_simultaneous_positions !== null && this.modeHoldings().length >= this.config().max_simultaneous_positions!),
     };
   }
   private freshAccount() {
@@ -392,9 +428,9 @@ export class Engine {
       {
         label: "Orders reconciled",
         ok:
-          this.pending("live").length === 0 && this.mismatchTickers.size === 0,
+          this.unresolved("live").length === 0 && this.mismatchTickers.size === 0,
         detail:
-          this.pending("live").length || this.mismatchTickers.size
+          this.unresolved("live").length || this.mismatchTickers.size
             ? "An order or position needs exchange confirmation. New orders are blocked."
             : "No unresolved Scout live orders or position differences.",
       },
@@ -444,7 +480,7 @@ export class Engine {
           fresh = b?.valid && b.observedAt <= this.now() + 5000 && this.now() - b.observedAt <= 30_000;
         const decision = this.decisions.get(g.marketTicker);
         const c = g.clock;
-        const distant = g.kickoffAt - this.now() > 60 * 60_000;
+        const distant = g.kickoffAt - this.now() > this.config().entry_window_start_minutes * 60_000;
         return {
           id: g.id,
           ticker: g.marketTicker,
@@ -465,7 +501,7 @@ export class Engine {
           indicative: !fresh,
           eligible: decision?.action === "buy",
           reason: distant
-            ? "Entry window opens one hour before kickoff."
+            ? `Entry window opens ${this.config().entry_window_start_minutes} minutes before kickoff.`
             : decision?.message || "Checking game data.",
           reliable: c.reliable,
         };
@@ -474,8 +510,10 @@ export class Engine {
       mode,
       paused: this.state.paused,
       settings: this.state.settings,
+      strategy: this.config(),
       games,
       performance,
+      bucketAnalytics: buildBucketAnalytics({ state: this.state, now: this.now(), performance }),
       positions: this.modeHoldings().map((p) => {
         const b = this.currentBook(p.ticker),
           fresh = b?.valid && b.observedAt <= this.now() + 5000 && this.now() - b.observedAt <= 30_000,
@@ -488,7 +526,10 @@ export class Engine {
           quantity: p.quantity,
           cost: (p.costMicros + p.entryFeesMicros) / 100,
           entry: p.initialAveragePrice,
-          target: p.initialAveragePrice * 2,
+          target: this.positionLadder(p).find(l => l.targetPrice !== null)?.targetPrice ?? p.initialAveragePrice,
+          ladder: this.positionLadder(p),
+          journal: p.journal,
+          finalState: p.exitManagement?.phase ?? "targets",
           bid,
           value: liquidation?.status === "complete" && liquidation.netProceedsMicros !== null ? liquidation.netProceedsMicros / 100 : null,
           status: p.exitReason || "Watching the price and clock.",
@@ -526,7 +567,7 @@ export class Engine {
       gates,
       liveReady: gates.every((g) => g.ok),
       keyConfigured: Boolean(this.credentials),
-      unresolved: this.pending().length,
+      unresolved: this.unresolved().length,
       csrf,
       ...(lossStopped
         ? {
@@ -587,16 +628,17 @@ export class Engine {
       };
       // Refresh and manage holdings before spending requests on candidate scouting.
       const held = this.modeHoldings();
-      const heldTickers = new Set(held.map((p) => p.ticker));
+      const heldTickers = new Set(this.observedHoldings().map((p) => p.ticker));
       await refresh([...heldTickers]);
+      for (const p of this.observedHoldings()) this.observePosition(p);
       for (const p of held) await this.managePosition(p);
+      for (const p of this.observedHoldings()) await this.observePublicTrades(p);
       const candidates = [...this.games.values()]
         .filter(
           (g) =>
             !heldTickers.has(g.marketTicker) &&
-            g.kickoffAt - this.now() <= 65 * 60_000 &&
-            g.kickoffAt - this.now() >= 5 * 60_000 &&
-            (g.indicativeAsk === null || g.indicativeAsk < 1000),
+            g.kickoffAt - this.now() <= (this.config().entry_window_start_minutes + 5) * 60_000 &&
+            g.kickoffAt - this.now() >= -this.config().near_kickoff_grace_minutes * 60_000,
         )
         .sort((a, b) => a.marketTicker.localeCompare(b.marketTicker));
       const selected: string[] = [];
@@ -661,8 +703,8 @@ export class Engine {
     const untilKickoff = game.kickoffAt - this.now();
     const decisionKey = `${this.state.mode}:${game.marketTicker}`;
     if (
-      untilKickoff <= 60 * 60_000 &&
-      untilKickoff >= 5 * 60_000 &&
+      untilKickoff <= this.config().entry_window_start_minutes * 60_000 &&
+      untilKickoff >= -this.config().near_kickoff_grace_minutes * 60_000 &&
       this.transientDecision.get(decisionKey) !== decision.reason
     ) {
       this.transientDecision.set(decisionKey, decision.reason);
@@ -675,7 +717,7 @@ export class Engine {
     if (
       decision.action === "buy" &&
       !this.state.paused &&
-      this.pending().length === 0 &&
+      this.unresolved().length === 0 &&
       this.freshExchange()
     ) {
       if (
@@ -692,6 +734,8 @@ export class Engine {
       )
         return;
       await this.execute(game, decision);
+      const holding = this.modeHoldings().find(p => p.ticker === game.marketTicker);
+      if (holding) await this.managePosition(holding);
     }
   }
   private async refreshGame(ticker: string): Promise<boolean> {
@@ -732,7 +776,7 @@ export class Engine {
     const game = this.games.get(p.ticker) || (p.game as KalshiGame);
     if (!game) return;
     p.game = game;
-    if (this.pending(p.mode).some((i) => i.ticker === p.ticker)) {
+    if (this.unresolved(p.mode).some((i) => i.ticker === p.ticker)) {
       p.exitReason = "Waiting for exchange confirmation before another order.";
       return;
     }
@@ -753,46 +797,111 @@ export class Engine {
       );
       return;
     }
-    const decision = decideExit({
-      game,
-      book: this.decisionBook(p.ticker),
-      position: {
-        quantity: p.quantity,
-        costBasis: Math.ceil(p.costMicros / 100),
-        entryFees: Math.ceil(p.entryFeesMicros / 100),
-        costBasisMicros: p.costMicros,
-        entryFeesMicros: p.entryFeesMicros,
-        initialCostMicros: p.initialCostMicros,
-        initialQuantityHundredths: p.initialQuantityHundredths,
-      },
-      now: this.now(),
-      settings: this.settings(),
-      feeSchedule: this.fees(game),
-      forceClose: p.forceClose,
+    this.observePosition(p);
+    if (this.freshExchange() && game.marketOpen)
+      await this.orderManager.manage(p, game, this.currentBook(p.ticker));
+  }
+  private observePosition(p: Holding) {
+    const game = this.games.get(p.ticker) ?? p.game as KalshiGame;
+    if (!game) return;
+    p.strategy ??= structuredClone(this.config());
+    p.journal ??= createTradeJournal({ requestedQuantity: (p.initialQuantityHundredths ?? quantityHundredths(p.quantity)) / 100,
+      entryPrice: Math.max(1, Math.round(p.initialAveragePrice)), at: p.openedAt });
+    const c = game.clock;
+    const fresh = c.reliable && c.observedAt <= this.now() + 5000 && this.now() - c.observedAt <= 90_000;
+    const levels = buildExitLadder({ entryCostMicros: p.initialCostMicros ?? Math.round(p.initialAveragePrice * (p.initialQuantityHundredths ?? quantityHundredths(p.quantity))),
+      entryQuantityHundredths: p.initialQuantityHundredths ?? quantityHundredths(p.quantity), priceRanges: game.priceRanges, config: p.strategy });
+    p.journal = observeTradeJournal(p.journal, {
+      at: this.now(), book: this.currentBook(p.ticker) ?? undefined, heldQuantity: p.quantity,
+      firstHalf: fresh && c.status === "in_progress" && (c.period === 1 || c.period === 2),
+      halftime: fresh && (c.status === "halftime" || c.status === "final" || (c.status === "in_progress" && (c.period ?? 0) > 2)),
+      firstHalfStartedAt: game.kickoffAt,
+      ...(game.lastTradePrice && game.lastTradeAt ? { lastTrade: { price: game.lastTradePrice, at: game.lastTradeAt } } : {}),
+      targets: levels.flatMap(l => l.targetPrice === null ? [] : [{ id: l.id, price: l.targetPrice, quantityHundredths: l.quantityHundredths }]),
     });
-    // Once a time/clock/manual exit is required, keep trying even if later updates recover.
-    if (decision.exitReason && decision.exitReason !== "profit_target")
-      p.forceClose = true;
-    p.exitReason = decision.message;
-    if (decision.reason === "profit_target" && !this.validFee(game)) {
-      p.exitReason = "Waiting for verified fees before attempting a profit-taking sale.";
-      this.store.save(this.state);
-      return;
+    this.save();
+  }
+  private async observePublicTrades(p: Holding) {
+    if (!this.market.getPublicTrades || !p.journal) return;
+    const game = this.games.get(p.ticker) ?? p.game as KalshiGame;
+    const c = game.clock, now = this.now();
+    const previous = this.lastTradeCheck.get(p.ticker);
+    if (!c.reliable || now - c.observedAt > 90_000 || c.status !== "in_progress" || (c.period !== 1 && c.period !== 2) || (previous && now - previous < 30_000)) return;
+    this.lastTradeCheck.set(p.ticker, now);
+    try {
+      const trades = await this.market.getPublicTrades({ ticker: p.ticker, minTs: Math.floor(Math.max(game.kickoffAt, previous ?? now - 30_000) / 1000), maxTs: Math.floor(now / 1000) });
+      for (const trade of trades) p.journal = observeTradeJournal(p.journal!, { at: now, heldQuantity: p.quantity, firstHalf: true,
+        firstHalfStartedAt: game.kickoffAt, lastTrade: { price: trade.price, at: trade.createdAt } });
+      this.save();
+    } catch { /* Trade-print reporting is optional. Executable bid monitoring continues. */ }
+  }
+  private async cancelIntent(intent: Intent) {
+    if (intent.status === "done") return;
+    intent.cancelRequestedAt ??= this.now();
+    this.save();
+    if (intent.mode === "practice") {
+      intent.status = "done"; intent.remainingQuantity = 0; intent.reserved = 0; this.save(); return;
     }
-    this.store.save(this.state);
-    if (decision.action === "sell" && this.freshExchange()) {
-      if (
-        p.mode === "live" &&
-        (!this.freshAccount() || this.mismatchTickers.has(p.ticker))
-      )
-        return;
-      await this.execute(game, decision, p);
+    // resolveIntent re-fetches fills, sends the cancellation, then fetches the
+    // final order/fills. Only confirmed canceled/executed orders become done.
+    await this.resolveIntent(intent);
+    if ((intent as Intent).status !== "done") await this.resolveIntent(intent);
+    this.accountOk = false;
+  }
+  private async placeManagedSell(p: Holding, game: KalshiGame, sell: ManagedSell) {
+    await this.execute(game, { action: "sell", reason: "profit_target", message: sell.reason,
+      order: { quantity: sell.quantity, remaining: sell.quantity, fills: [], estimatedNotional: 0, estimatedFees: 0, estimatedNet: 0, limitPrice: sell.price, maxCost: 0 } }, p, sell);
+  }
+  private matchPaperOrders(p: Holding, game: KalshiGame) {
+    if (p.mode !== "practice" || !this.validFee(game)) return;
+    for (const i of this.pending("practice").filter(i => i.holdingId === p.id && i.action === "sell" && i.status === "resting")
+      .sort((a, b) => a.price - b.price || a.createdAt - b.createdAt || a.id.localeCompare(b.id))) {
+      const book = this.decisionBook(p.ticker);
+      if (!book?.valid || book.observedAt > this.now() + 5000 || this.now() - book.observedAt > 30_000) return;
+      const remaining = Math.min(quantityHundredths(i.quantity) - (i.appliedQuantityHundredths ?? 0), quantityHundredths(p.quantity));
+      if (!remaining) continue;
+      const result = simulateOrder({ side: "sell", levels: book.bids, quantity: remaining / 100, limitPrice: i.price, feeSchedule: this.fees(game) });
+      if (result.quantity > 0) {
+        this.paperLiquidity.consume(i.ticker, "sell", result.fills);
+        this.state.paperLiquidity = this.paperLiquidity.snapshot();
+        const offset = i.fillIds.length;
+        this.applyFills(i, result.fills.map((f, n) => ({ id: `${i.id}_${offset + n}`, orderId: i.orderId ?? i.id,
+          ticker: i.ticker, action: "sell", quantity: f.quantity, quantityHundredths: quantityHundredths(f.quantity),
+          price: f.price, costMicros: f.price * quantityHundredths(f.quantity), feeMicros: f.fees * 100, createdAt: this.now() })));
+      }
+      i.remainingQuantity = (quantityHundredths(i.quantity) - (i.appliedQuantityHundredths ?? 0)) / 100;
+      if (!i.remainingQuantity) i.status = "done";
+      this.updateAttempt(i);
+      this.save();
     }
+  }
+  private updateAttempt(i: Intent) {
+    if (i.purpose !== "halftime") return;
+    const p = this.state.holdings.find(p => p.id === i.holdingId);
+    if (!p?.journal) return;
+    p.journal = recordHalftimeAttempt(p.journal, { id: i.id, at: i.createdAt, mode: p.strategy?.halftime_exit_mode ?? "marketable_limit",
+      quantityHundredths: quantityHundredths(i.quantity), limitPrice: i.price, orderId: i.orderId,
+      outcome: i.status === "uncertain" ? "uncertain" : (i.appliedQuantityHundredths ?? 0) === quantityHundredths(i.quantity) ? "filled" :
+        (i.appliedQuantityHundredths ?? 0) > 0 ? "partial" : i.status === "resting" ? "resting" : i.status === "done" ? "rejected" : "submitted" });
+  }
+  private positionLadder(p: Holding) {
+    const game = this.games.get(p.ticker) ?? p.game as KalshiGame;
+    return buildExitLadder({ entryCostMicros: p.initialCostMicros ?? Math.round(p.initialAveragePrice * (p.initialQuantityHundredths ?? quantityHundredths(p.quantity))),
+      entryQuantityHundredths: p.initialQuantityHundredths ?? quantityHundredths(p.quantity), priceRanges: game.priceRanges,
+      config: p.strategy ?? this.config() }).map(l => {
+      const intents = this.state.intents.filter(i => i.holdingId === p.id && i.stageId === l.id && i.action === "sell");
+      const sold = intents.reduce((n, i) => n + (i.appliedQuantityHundredths ?? 0), 0);
+      return { id: l.id, index: l.index, label: l.runner ? "Runner" : `Target ${l.index + 1}`, targetPrice: l.targetPrice,
+        quantity: l.quantityHundredths / 100, soldQuantity: sold / 100, remainingQuantity: Math.max(0, l.quantityHundredths - sold) / 100,
+        orderIds: intents.flatMap(i => i.orderId ? [i.orderId] : []),
+        status: sold >= l.quantityHundredths ? "filled" : intents.some(i => i.status === "resting") ? "resting" : intents.some(i => i.status !== "done") ? "confirming" : l.runner ? (p.strategy ?? this.config()).runner_exit_mode : "planned" };
+    });
   }
   private async execute(
     game: KalshiGame,
     decision: StrategyDecision,
     holding?: Holding,
+    managed?: ManagedSell,
   ) {
     const order = decision.order;
     if (!order || !(decision.action === "buy" || decision.action === "sell"))
@@ -813,6 +922,11 @@ export class Engine {
       reason: decision.message,
       fillIds: [],
       game,
+      timeInForce: managed ? "good_till_canceled" : "immediate_or_cancel",
+      stageId: managed?.stageId,
+      purpose: managed?.purpose ?? (decision.action === "buy" ? "entry" : "manual"),
+      strategy: structuredClone(holding?.strategy ?? this.config()),
+      ...(decision.action === "buy" ? { entryBook: this.currentBook(game.marketTicker) ?? undefined } : {}),
     };
     this.state.intents.push(intent);
     if (intent.action === "buy")
@@ -824,6 +938,7 @@ export class Engine {
       decision.message,
     );
     if (intent.mode === "practice") {
+      if (managed) { intent.status = "resting"; intent.orderId = intent.id; intent.remainingQuantity = intent.quantity; this.updateAttempt(intent); this.save(); return; }
       const fills = order.fills.map((f, i): KalshiFill => ({
         id: `${intent.id}_${i}`,
         orderId: intent.id,
@@ -836,11 +951,12 @@ export class Engine {
         feeMicros: f.fees * 100,
         createdAt: this.now(),
       }));
-      this.applyFills(intent, fills);
       this.paperLiquidity.consume(intent.ticker, intent.action, order.fills);
+      this.state.paperLiquidity = this.paperLiquidity.snapshot();
+      this.applyFills(intent, fills);
       intent.status = "done";
       intent.reserved = 0;
-      this.store.save(this.state);
+      this.save();
       return;
     }
     try {
@@ -854,10 +970,10 @@ export class Engine {
           ? Math.min(
               bookDeadline,
               game.clock.observedAt + 90_000,
-              game.kickoffAt - 5 * 60_000,
+              game.kickoffAt + (this.config().near_kickoff_grace_minutes || -this.config().entry_window_end_minutes) * 60_000,
               game.fee.observedAt + 60_000,
             )
-          : bookDeadline;
+          : managed ? this.now() + 30_000 : bookDeadline;
       const response = await this.account.submitOrder({
         ticker: intent.ticker,
         action: intent.action,
@@ -866,10 +982,11 @@ export class Engine {
         clientOrderId: intent.id,
         priceRanges: game.priceRanges,
         fee: game.fee,
+        timeInForce: intent.timeInForce,
         validUntil,
         validateBeforeSubmit: () => {
           const b = streamed ? this.stream?.getBook(intent.ticker) : this.currentBook(intent.ticker);
-          return Boolean(b?.valid && this.now() <= validUntil && this.freshExchange() &&
+          return Boolean((managed || b?.valid) && this.now() <= validUntil && this.freshExchange() &&
             (intent.action === "sell" || !this.state.paused));
         },
       });
@@ -899,6 +1016,8 @@ export class Engine {
       }
     }
     this.accountOk = false; // A new account snapshot is required before the next order.
+    this.updateAttempt(intent);
+    this.save();
   }
   applyFills(intent: Intent, fills: KalshiFill[]) {
     const game = intent.game as KalshiGame;
@@ -953,7 +1072,11 @@ export class Engine {
                 "A fee adjustment needs position reconciliation.",
               );
             p.entryFeesMicros += delta;
-          } else this.recordRealized(f.createdAt, intent.mode, -delta);
+          } else {
+            this.recordRealized(f.createdAt, intent.mode, -delta);
+            const event = p?.journal?.realizedEvents.find(e => e.id === f.id);
+            if (p?.journal && event) p.journal = recordJournalRealized(p.journal, { ...event, netMicros: event.netMicros - delta });
+          }
           intent.appliedFeeMicros = (intent.appliedFeeMicros ?? 0) + delta;
           previous.feeMicros = f.feeMicros;
           this.log(
@@ -974,11 +1097,15 @@ export class Engine {
       )
         throw new Error("Exchange fills exceed the submitted quantity.");
       let p = this.state.holdings.find((h) => h.id === intent.holdingId);
+      if (intent.action === "sell" && (!p || f.quantityHundredths > quantityHundredths(p.quantity)))
+        throw new Error("Exchange sale exceeds Scout’s recorded holdings.");
       intent.fillRecords ??= {};
       intent.fillRecords[f.id] = {
         quantityHundredths: f.quantityHundredths,
         costMicros: f.costMicros,
         feeMicros: f.feeMicros,
+        createdAt: f.createdAt,
+        appliedSequence: 1 + this.state.intents.reduce((max, i) => Object.values(i.fillRecords ?? {}).reduce((n, record) => Math.max(n, record.appliedSequence ?? 0), max), 0),
       };
       if (intent.action === "buy") {
         if (!p) {
@@ -997,6 +1124,8 @@ export class Engine {
             initialCostMicros: 0,
             initialQuantityHundredths: 0,
             forceClose: false,
+            strategy: structuredClone(intent.strategy ?? this.config()),
+            journal: createTradeJournal({ requestedQuantity: intent.quantity, entryPrice: intent.price, at: intent.createdAt, book: intent.entryBook }),
             game,
           };
           this.state.holdings.push(p);
@@ -1005,9 +1134,9 @@ export class Engine {
           (quantityHundredths(p.quantity) + f.quantityHundredths) / 100;
         p.costMicros += f.costMicros;
         p.entryFeesMicros += f.feeMicros;
-        p.initialAveragePrice = p.costMicros / quantityHundredths(p.quantity);
-        p.initialCostMicros = p.costMicros;
-        p.initialQuantityHundredths = quantityHundredths(p.quantity);
+        p.initialCostMicros = (p.initialCostMicros ?? (p.costMicros - f.costMicros)) + f.costMicros;
+        p.initialQuantityHundredths = (p.initialQuantityHundredths ?? (quantityHundredths(p.quantity) - f.quantityHundredths)) + f.quantityHundredths;
+        p.initialAveragePrice = p.initialCostMicros / p.initialQuantityHundredths;
         intent.appliedQuantityHundredths = applied;
         intent.appliedCostMicros =
           (intent.appliedCostMicros ?? 0) + f.costMicros;
@@ -1036,6 +1165,8 @@ export class Engine {
         p.costMicros -= cost;
         p.entryFeesMicros -= fees;
         this.recordRealized(f.createdAt, p.mode, net);
+        if (p.journal) p.journal = recordJournalRealized(p.journal, { id: f.id, at: f.createdAt, netMicros: net });
+        if (!p.quantity) { p.exitManagement ??= {}; p.exitManagement.phase = "closed"; }
         intent.appliedQuantityHundredths = applied;
         intent.appliedCostMicros =
           (intent.appliedCostMicros ?? 0) + f.costMicros;
@@ -1106,20 +1237,37 @@ export class Engine {
       intent.appliedFeeMicros = previous.reduce((s, f) => s + f.feeMicros, 0);
     }
     this.applyFills(intent, fills);
-    if (order.status === "resting") {
-      await this.account.cancelOrder(order.id, intent.ticker);
-      intent.status = "uncertain";
-    } else if (
+    const consistent =
       count === quantityHundredths(order.filledQuantity) &&
       count >= quantityHundredths(intent.acknowledgedFilled ?? 0) &&
       intent.appliedQuantityHundredths === count &&
       intent.appliedCostMicros === order.fillCostMicros &&
-      intent.appliedFeeMicros === order.feeMicros
-    ) {
+      intent.appliedFeeMicros === order.feeMicros;
+    if (order.status === "resting") {
+      if (intent.timeInForce === "good_till_canceled" && !intent.cancelRequestedAt) {
+        if (consistent && quantityHundredths(order.remainingQuantity) + count === quantityHundredths(intent.quantity)) {
+          intent.status = "resting";
+          intent.remainingQuantity = order.remainingQuantity;
+        } else {
+          // A fill may arrive between the order and fill snapshots. Wait for
+          // matching totals without sacrificing the resting order's place.
+          intent.status = "uncertain";
+        }
+      } else {
+        intent.status = "uncertain";
+        if (!intent.cancelSentAt || this.now() - intent.cancelSentAt >= (intent.strategy ?? this.config()).minimum_replacement_seconds * 1000) {
+          intent.cancelSentAt = this.now();
+          this.save();
+          await this.account.cancelOrder(order.id, intent.ticker);
+        }
+      }
+    } else if (consistent) {
       intent.status = "done";
       intent.reserved = 0;
+      intent.remainingQuantity = 0;
     } else intent.status = "uncertain";
-    this.store.save(this.state);
+    this.updateAttempt(intent);
+    this.save();
   }
   private finishSettlement(
     p: Holding,
@@ -1133,6 +1281,11 @@ export class Engine {
     p.costMicros = 0;
     p.entryFeesMicros = 0;
     this.recordRealized(at, p.mode, net);
+    if (p.journal) p.journal = recordJournalRealized(p.journal, { id: `settlement:${p.id}`, at, netMicros: net });
+    p.exitManagement ??= {}; p.exitManagement.phase = "closed";
+    for (const i of this.pending(p.mode).filter(i => i.holdingId === p.id)) {
+      if (p.mode === "practice") { i.status = "done"; i.remainingQuantity = 0; }
+    }
     this.log(
       "settlement",
       `${label}: ${p.team}`,
@@ -1152,10 +1305,24 @@ export class Engine {
       this.balance = balance.balance;
       this.externalTickers.clear();
       this.mismatchTickers.clear();
-      const live = this.modeHoldings("live");
+      // An exchange working order wins over a stale local "done" flag.
+      for (const o of orders) {
+        const i = this.state.intents.find(i => i.mode === "live" && (i.orderId === o.id || i.id === o.clientOrderId));
+        if (i && (i.status === "done" || !i.orderId)) {
+          i.orderId = o.id; i.status = "uncertain"; this.save(); await this.resolveIntent(i);
+        }
+      }
+      const live = this.state.holdings.filter(p => p.mode === "live" && (p.quantity > 0 || positions.some(x => x.ticker === p.ticker && x.quantity !== 0)));
       for (const p of live) {
         const actual =
           positions.find((x) => x.ticker === p.ticker)?.quantity || 0;
+        if (actual > 0 && actual !== p.quantity) {
+          // Recover only attributable Scout fills, never adopt an unrelated
+          // manual position merely because its ticker matches.
+          const related = this.state.intents.filter(i => i.mode === "live" && i.holdingId === p.id);
+          for (const i of related) await this.resolveIntent(i);
+          if (!related.some(i => i.status === "pending" || i.status === "uncertain")) restoreHoldingFromFills(p, related, actual);
+        }
         if (
           quantityHundredths(Math.abs(actual)) !==
             quantityHundredths(p.quantity) ||
@@ -1189,6 +1356,9 @@ export class Engine {
           p.exitReason =
             "Account position differs from Scout records. Orders are paused for this market.";
         }
+        const reservedSells = this.pending("live").filter(i => i.ticker === p.ticker && i.action === "sell")
+          .reduce((n, i) => n + quantityHundredths(i.quantity) - (i.appliedQuantityHundredths ?? 0), 0);
+        if (reservedSells > quantityHundredths(p.quantity)) this.mismatchTickers.add(p.ticker);
       }
       for (const p of positions)
         if (p.quantity !== 0 && !live.some((h) => h.ticker === p.ticker))
@@ -1201,7 +1371,7 @@ export class Engine {
         }
       this.accountAt = this.now();
       this.accountOk =
-        this.pending("live").length === 0 && this.mismatchTickers.size === 0;
+        this.unresolved("live").length === 0 && this.mismatchTickers.size === 0;
       this.accountMessage = this.accountOk
         ? "Account checked. Existing activity outside Scout is excluded."
         : "Exchange records need confirmation. Orders remain blocked until they match.";
@@ -1315,6 +1485,14 @@ export class Engine {
       "Limits updated",
       "Your per-game, total exposure, and daily loss limits were saved.",
     );
+  }
+  setStrategy(config: StrategyConfig) {
+    const parsed = parseStrategyConfig(config);
+    // Existing positions retain their entry-time strategy snapshot.
+    for (const p of this.modeHoldings()) p.strategy ??= structuredClone(this.config());
+    this.state.strategy = parsed;
+    this.syncStreamMarkets();
+    this.log("settings", "Strategy saved", "New entries use these rules. Existing positions keep their recorded ladder and risk limits are unchanged.");
   }
   private safeError(error: unknown) {
     return error instanceof KalshiApiError
